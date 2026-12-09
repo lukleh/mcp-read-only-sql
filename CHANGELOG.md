@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python 3.15 is supported and tested in CI.
+
 ### Fixed
 
 - Cancelling an SSH tunnel start whose `ssh` process then fails to spawn no
