@@ -7,6 +7,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling an SSH tunnel start whose `ssh` process then fails to spawn no
+  longer reports a stray "exception in shielded future" error to the event
+  loop's exception handler on Python 3.14 and later.
+
 ## [0.9.0] - 2026-11-09
 
 ### Changed
