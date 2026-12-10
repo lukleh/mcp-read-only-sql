@@ -507,8 +507,16 @@ async def test_spawn_cancellation_reaps_sshpass_descendant(monkeypatch, child):
         assert processes[0].returncode is not None
         assert tunnel.ssh_process is None
         assert tunnel._stop_task is None
-        with pytest.raises(ProcessLookupError):
-            os.kill(descendant, 0)
+        # sshpass forwards TERM and exits without waiting for its child, so the
+        # descendant can still be exiting when the wrapper has been reaped.
+        # Without the forwarded TERM it would outlive this bounded wait.
+        async with asyncio.timeout(2):
+            while True:
+                try:
+                    os.kill(descendant, 0)
+                except ProcessLookupError:
+                    break
+                await asyncio.sleep(0.01)
         descendant = None
         # Both the SSH banner connection and fixture's connection must close.
         while await asyncio.wait_for(loop.sock_recv(accepted, 4096), 1):
