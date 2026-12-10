@@ -372,22 +372,25 @@ class CLISSHTunnel:
                 env=env,
                 preexec_fn=os.setsid,  # Create new process group for cleanup
             ))
+            # asyncio.wait, not asyncio.shield: both leave construction running
+            # when this task is cancelled, but since Python 3.14 a cancelled
+            # shield reports a later failure of its inner task to the loop's
+            # exception handler, although the result is retrieved below.
             try:
-                self.ssh_process = await asyncio.shield(creation)
+                await asyncio.wait({creation})
             except asyncio.CancelledError:
                 # CPython's cancelled construction kills only the direct child.
                 # sshpass starts ssh in another session, so retain construction
                 # and let our cleanup send TERM through sshpass to that child.
                 while not creation.done():
                     try:
-                        await asyncio.shield(creation)
+                        await asyncio.wait({creation})
                     except asyncio.CancelledError:
                         continue
-                    except Exception:
-                        break
                 with suppress(asyncio.CancelledError, Exception):
                     self.ssh_process = creation.result()
                 raise
+            self.ssh_process = creation.result()
 
             # Poll the local forwarded port until ssh has finished
             # authenticating and the listener is actually accepting
