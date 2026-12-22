@@ -17,3 +17,6 @@ ALTER ROLE testuser SET search_path = shadow, public;
 -- Harmless computed field, callable by explicit function or field notation.
 CREATE FUNCTION public.review_label(public.users) RETURNS text
     LANGUAGE sql IMMUTABLE AS $$ SELECT 'reviewed'::text $$;
+
+-- Real columns that happen to share the names of visible routines.
+CREATE VIEW public.review_columns AS SELECT 1 AS review_label, 2 AS md5;

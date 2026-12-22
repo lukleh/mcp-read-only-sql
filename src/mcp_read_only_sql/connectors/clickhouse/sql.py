@@ -6,6 +6,7 @@ Tokenize native literals and comments without rewriting the submitted SQL.
 
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 import sqlglot
 from sqlglot import exp
@@ -24,6 +25,7 @@ class _Token:
     kind: str
     value: str
     end: int
+    encoded_prefix: int | None = None
 
 
 def _tokens(query: str) -> tuple[list[_Token], bool]:
@@ -60,8 +62,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             encoded = _ENCODED_STRING.match(query, i)
             if encoded is None:
                 raise ReadOnlyQueryError("Invalid ClickHouse encoded string literal")
+            tokens.append(_Token("string", "", encoded.end(), encoded_prefix=i))
             i = encoded.end()
-            tokens.append(_Token("string", "", i))
         elif ch in "‘“":
             parser_compatible = False
             # ClickHouse's Unicode quotes do not have escape sequences.
@@ -114,7 +116,7 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
 _READ_COMMANDS = {"SELECT", "FROM", "SHOW", "DESCRIBE", "DESC", "EXISTS", "VALUES"}
 _EXPLAIN_MODES = {
     "AST", "SYNTAX", "QUERY", "TREE", "PLAN", "PIPELINE", "ESTIMATE",
-    "OPTIMIZATIONS", "ANALYZE",
+    "OPTIMIZATIONS", "ANALYZE", "WHATIF", "SUBSTRAIT",
 }
 
 
@@ -165,6 +167,14 @@ def _require_read_statement(tokens: list[_Token]) -> None:
     raise ReadOnlyQueryError("Unknown or prohibited ClickHouse command. Only read-only queries are allowed")
 
 
+def is_explain_ast(query: str) -> bool:
+    """Identify validated EXPLAIN AST queries, including leading comments."""
+    if "explain" not in query.lower():
+        return False
+    tokens, _ = _tokens(query)
+    return len(tokens) >= 2 and tokens[0].value == "EXPLAIN" and tokens[1].value == "AST"
+
+
 def sanitize_clickhouse_read_only_sql(query: str) -> str:
     """Keep one statement and reserve output format for the connector."""
     if not query or not query.strip():
@@ -187,10 +197,13 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
                 "ClickHouse INTO OUTFILE is not allowed; results use managed files"
             )
     _require_read_statement(tokens)
-    if any(token.kind == "word" and token.value == "FORMAT" for token in tokens):
-        # FORMAT is not a reserved identifier: only a dialect parse can tell
-        # an output clause from a column, alias, or function with that name.
-        # Queries without the token remain entirely in ClickHouse's grammar.
+    # An output FORMAT needs a following identifier. A trailing alias,
+    # format(...), or format followed by punctuation cannot be that clause.
+    # Check every occurrence, including after any innocuous ones.
+    if any(
+        token.value == "FORMAT" and following.value not in {"(", ")", ",", ";", "=", "."}
+        for token, following in pairwise(tokens)
+    ):
         if not parser_compatible:
             # SQLGlot treats these native quote/whitespace forms as identifiers,
             # which can hide output clauses. Refuse rather than rewrite SQL.
@@ -203,7 +216,14 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             # Parse only through the last SQL token, excluding that semicolon
             # and trailing comments, including ClickHouse's // syntax.
             last_token = tokens[-2] if semicolons else tokens[-1]
-            trees = sqlglot.parse(stripped[:last_token.end], read="clickhouse")
+            # SQLGlot does not recognize native hex/bit literals. Their
+            # contents were checked as digits only. Mask just the prefix
+            # in the parser copy so they stay opaque string tokens.
+            parser_sql = list(stripped[:last_token.end])
+            for token in tokens:
+                if token.encoded_prefix is not None:
+                    parser_sql[token.encoded_prefix] = " "
+            trees = sqlglot.parse("".join(parser_sql), read="clickhouse")
         except SqlglotError as exc:
             raise ReadOnlyQueryError(
                 "Cannot validate ClickHouse FORMAT usage; quote identifiers named FORMAT "

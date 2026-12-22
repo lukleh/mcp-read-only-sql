@@ -7,6 +7,15 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- PostgreSQL accepts qualified columns that share a function name when the
+  guard can confirm the column from the query or relation metadata.
+- ClickHouse accepts more uses of `format` as a column, alias or function
+  with native literals and in read-only query plans. Python sends the output
+  format for `EXPLAIN AST` in the HTTP header so the plan describes the
+  submitted query and the TSV file retains its header.
+
 ### Security
 
 - ClickHouse now filters commands before connecting and sends `readonly=1`
@@ -14,7 +23,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   to mode 2 must switch to mode 1. The minimum clickhouse-connect version
   is 0.7.19 for managed result streaming.
 - PostgreSQL checks possible computed fields and refuses ambiguous custom
-  function names. Qualify trusted helpers when a catalog overload exists.
+  function names. Sampling methods and qualified operator schemas are checked
+  as well. Qualify trusted helpers when a catalog overload exists.
   Positive sub-millisecond statement timeouts now use one millisecond.
 
 ## [0.9.1] - 2026-12-10

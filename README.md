@@ -49,21 +49,23 @@ ClickHouse queries must omit explicit output `FORMAT` clauses, including on
 syntax involving `FORMAT` is refused with guidance to remove the output clause
 or quote an identifier named `FORMAT`.
 
-The current parser also refuses queries that combine an unquoted `format`
-identifier with hex or binary literals such as `x'41'` or `b'01000001'`.
-Quote the identifier, for example `WHERE "format" = x'41'`, as a workaround.
-When unquoted `FORMAT` is present, Unicode quote delimiters and ClickHouse-only
-whitespace are also refused because the parser tokenizes them differently. Use
-ASCII syntax or quote an identifier named `FORMAT`.
+A trailing `AS format` alias and calls to `format(...)` work with native
+ClickHouse literals. When a possible output clause needs a dialect parse,
+the guard treats hex and bit literals as strings in the parser copy only.
+Ambiguous uses alongside Unicode quote delimiters or ClickHouse-only
+whitespace can still require quoting the identifier as `"format"`.
 
 PostgreSQL also checks visible function and operator definitions in the query
 transaction. A visible `public.length(integer)` can cause `length('abc')` to be
 refused. Use `pg_catalog.length(...)` or `OPERATOR(pg_catalog.<operator>)`
 for explicit calls. Restrict the login's `search_path` to trusted schemas for
 implicit comparisons and field references. PostgreSQL can interpret a field as
-a function of a row. A qualified column that shares a name with an untrusted
-one-argument function may be refused. Use an unambiguous unqualified column
-when appropriate. Review inherited and PUBLIC execution rights, security-definer
+a function of a row. The guard checks local aliases, named projections and
+the table's column metadata before treating a qualified name as a possible
+function call. If the source is unclear, for example after a wildcard projection,
+a conflicting routine may still cause a refusal. Give the projected column an
+explicit alias or use an unambiguous unqualified column in that case.
+Review inherited and PUBLIC execution rights, security-definer
 routines, views, casts and types. Client checks cannot inspect their behavior.
 
 See the [enforcement matrix](READ_ONLY_ENFORCEMENT_MATRIX.md) for the controls

@@ -324,6 +324,10 @@ async def test_real_client_keeps_managed_output_control(
             ),
             ["year", "2024"],
         ),
+        ("SELECT x'41' AS format", ["format", "A"]),
+        ("SELECT ‘native’ AS format", ["format", "native"]),
+        ("SELECT format('value {}', x'41') AS result", ["result", "value A"]),
+        ("SELECT format FROM (SELECT b'01000001' AS format)", ["format", "A"]),
         ("SELECT 1 AS format; -- trailing comment", ["format", "1"]),
         ("SELECT 1 AS format; /* trailing comment */", ["format", "1"]),
         ("SELECT 1 AS format; // trailing comment", ["format", "1"]),
@@ -363,8 +367,23 @@ def test_command_policy_rejects_non_reads(query):
     "WITH 1 AS x SELECT x", "WITH t AS (SELECT 1) SELECT * FROM t",
     "EXPLAIN PIPELINE graph=1, compact=0 SELECT 1", "EXPLAIN ANALYZE SELECT 1",
     "EXPLAIN QUERY TREE WITH x AS (SELECT 1) SELECT * FROM x",
+    "EXPLAIN WHATIF empirical=0 SELECT 1", "EXPLAIN SUBSTRAIT SELECT 1",
+    "EXPLAIN SYNTAX SELECT 1 AS format", "EXPLAIN AST SELECT format('a')",
     "(SELECT 1) UNION ALL (SELECT 2)", "SHOW CREATE TABLE events",
     "EXISTS TABLE events", "DESCRIBE TABLE events", "FROM events SELECT count()",
 ])
 def test_native_read_commands_are_preserved(query):
     assert sanitize_clickhouse_read_only_sql(query) == query
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT x'41' AS format FORMAT JSON",
+    "SELECT format('value {}', x'41') FORMAT JSON",
+    "SELECT format FROM (SELECT b'01000001' AS format) FORMAT JSON",
+    "EXPLAIN AST SELECT format('a') FORMAT TabSeparated",
+    "SELECT ‘native’ AS format FORMAT JSON",
+    "SELECT 1 AS format FORMAT /* comment */ `CSV`",
+])
+def test_output_format_after_a_legitimate_format_identifier_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="FORMAT"):
+        sanitize_clickhouse_read_only_sql(query)

@@ -112,8 +112,19 @@ catalog overloads. An unqualified configuration entry requires a single visible
 schema. A qualified entry restricts calls to the named schemas. Configuration
 trusts all overloads within that scope. Field notation is checked separately
 for visible one-argument functions, including default and variadic arguments.
-Use explicit calls for trusted custom routines. A name collision can cause a
-conservative refusal even if a real column exists.
+Use explicit calls for trusted custom routines.
+
+The guard recognizes column alias lists and named outputs of derived tables
+and local CTEs. For table and view references it checks `pg_attribute` for
+a matching live column on the resolved relation. Proof applies only to that
+reference. An unresolved reference elsewhere still requires the function
+check. Wildcards, ambiguous scopes, recursive CTEs and parenthesized composite
+expressions may still receive a conservative refusal. The checks run in the
+query transaction and assume trusted schemas and stable definitions.
+
+Unqualified `TABLESAMPLE` methods are checked for a visible non-catalog
+handler with the exact `internal` argument. A same-named scalar overload
+does not by itself block ordinary sampling.
 
 ## ClickHouse
 

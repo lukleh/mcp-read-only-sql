@@ -91,6 +91,8 @@ BLOCKED_READ_ONLY_TRANSACTION_ESCAPES = [
     "SELECT 1 OPERATOR(public.===) 2",
     "SELECT * FROM users TABLESAMPLE system_rows (10)",
     "SELECT * FROM users TABLESAMPLE public.system (10)",
+    'SELECT * FROM users TABLESAMPLE "System" (10)',
+    "SELECT 1 OPERATOR(pg_catalog.public.===) 2",
     "SELECT * FROM users ORDER BY id USING OPERATOR(public.<<<)",
     "SELECT * FROM users ORDER BY id USING OPERATOR(myschema.<)",
     "SELECT 1 FOR UPDATE",
@@ -419,3 +421,18 @@ def test_shadow_guard_block_raises_with_the_marker():
     block = postgresql_shadow_guard_block("SELECT 'x' AS shadow")
     assert block.startswith("DO $readonly_guard$")
     assert f"RAISE EXCEPTION '{SHADOW_GUARD_PREFIX} %" in block
+
+
+@pytest.mark.security
+def test_sampling_checks_only_visible_handler_signatures():
+    sql = postgresql_shadow_query("SELECT * FROM users TABLESAMPLE SYSTEM (10)")
+    assert sql and "pg_catalog.internal" in sql and "pg_catalog.pg_function_is_visible" in sql
+    assert postgresql_shadow_query("SELECT * FROM users TABLESAMPLE pg_catalog.system (10)") is None
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("projection", ["u.*", "(u).*"])
+def test_wildcard_alias_is_not_proof_of_a_column(projection):
+    query = f"SELECT s.review_label FROM (SELECT {projection} AS review_label FROM users u) s"
+    sql = postgresql_shadow_query(query)
+    assert sql and "'review_label'" in sql

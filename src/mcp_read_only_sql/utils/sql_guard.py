@@ -227,18 +227,17 @@ def postgresql_shadow_query(
     _, policy = _analyze(query, allowed_functions)
     parts = []
     checks = []
-    if policy.fields:
-        # Field projection can be resolved as a one-argument function.
-        # Include defaults and variadics. Require explicit syntax for
-        # custom exceptions so a misspelled field cannot invoke them.
-        unsafe = policy.fields - PG_CATALOG_ALLOWED_FUNCTIONS
+    if policy.fields or policy.columns:
+        checks.append(_computed_field_check(policy))
+    if policy.sample_methods:
+        # TABLESAMPLE resolves the exact handler(internal) signature.
+        # Ordinary user functions named system or bernoulli are unrelated.
         checks.append(
-            f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.fields)}) "
-            "AND p.pronargs OPERATOR(pg_catalog.>) 0 "
-            "AND (p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults "
-            "OPERATOR(pg_catalog.<=) 1 OR p.provariadic OPERATOR(pg_catalog.<>) 0) "
-            "AND (n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
-            f"OR p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(unsafe)})))"
+            f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.sample_methods)}) "
+            "AND n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
+            "AND p.pronargs OPERATOR(pg_catalog.=) 1 "
+            "AND p.proargtypes[0] OPERATOR(pg_catalog.=) 'pg_catalog.internal'::pg_catalog.regtype "
+            "AND pg_catalog.pg_function_is_visible(p.oid))"
         )
     if policy.custom_bare:
         # Trust overloads within one schema, never an ambiguous search path.
@@ -368,6 +367,103 @@ def _name_array(names: set[str]) -> str:
     return f"ARRAY[{quoted}]::pg_catalog.name[]"
 
 
+def _computed_field_check(policy: _ReadOnlyPolicy) -> str:
+    """Check implicit calls only where a real column cannot be established."""
+    names = policy.fields | {field for field, _ in policy.columns}
+    unresolved = f"p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.fields)})"
+    if policy.columns:
+        # Match every use separately. A real column on one table must never
+        # exempt the same spelling on another table or in another scope.
+        rows = ", ".join(
+            f"({_literal(field)}::pg_catalog.name, {_literal(relation)})"
+            for field, relation in sorted(policy.columns)
+        )
+        unresolved += (
+            f" OR EXISTS (SELECT 1 FROM (VALUES {rows}) AS f(field_name, relation_name) "
+            "WHERE f.field_name OPERATOR(pg_catalog.=) p.proname "
+            "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a "
+            "WHERE a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(f.relation_name) "
+            "AND a.attname OPERATOR(pg_catalog.=) f.field_name AND NOT a.attisdropped))"
+        )
+    # Include defaults and variadics. Custom exceptions require explicit calls.
+    unsafe = names - PG_CATALOG_ALLOWED_FUNCTIONS
+    return (
+        f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(names)}) "
+        "AND p.pronargs OPERATOR(pg_catalog.>) 0 "
+        "AND (p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults "
+        "OPERATOR(pg_catalog.<=) 1 OR p.provariadic OPERATOR(pg_catalog.<>) 0) "
+        "AND (n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
+        f"OR p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(unsafe)})) "
+        f"AND ({unresolved}))"
+    )
+
+
+def _relation_path(*parts: str | None) -> str:
+    """Quote each component of the identifier passed as data to to_regclass."""
+    return ".".join('"' + part.replace('"', '""') + '"' for part in parts if part is not None)
+
+
+def _projects_column(query: ast.SelectStmt, field: str) -> bool:
+    """Only explicit names and direct column projections have known labels here."""
+    for target in query.targetList or ():
+        value = target.val
+        if isinstance(value, ast.ColumnRef) and isinstance(value.fields[-1], ast.A_Star):
+            continue
+        if isinstance(value, ast.A_Indirection) and isinstance(value.indirection[-1], ast.A_Star):
+            continue
+        name = target.name
+        if name is None and isinstance(value, ast.ColumnRef):
+            name = value.fields[-1].sval
+        if name == field:
+            return True
+    return False
+
+
+def _field_source(ancestors: visitors.Ancestor, qualifier: str):
+    """Find a local FROM item. Do not infer outer or lateral visibility."""
+    scope = ancestors.find_nearest(ast.SelectStmt)
+    if scope is None:
+        return None
+    sources = list(scope.node.fromClause or ())
+    if scope.member == "fromClause":
+        join = ancestors.find_nearest(ast.JoinExpr)
+        if join is None or join.member != "quals" or join.find_nearest(ast.SelectStmt) != scope:
+            return None
+        sources = [join.node.larg, join.node.rarg]
+    while sources:
+        item = sources.pop()
+        if isinstance(item, ast.RangeTableSample):
+            item = item.relation
+        if isinstance(item, ast.JoinExpr) and item.alias is None:
+            sources.extend((item.larg, item.rarg))
+            continue
+        if not isinstance(item, (ast.RangeVar, ast.RangeSubselect)):
+            continue
+        if item.alias is not None:
+            if item.alias.aliasname != qualifier:
+                continue
+            if item.alias.colnames:
+                return item.alias.colnames
+        elif not isinstance(item, ast.RangeVar) or item.relname != qualifier:
+            continue
+        if isinstance(item, ast.RangeSubselect):
+            return item.subquery
+        if item.schemaname is None:
+            # An inherited CTE can hide a table of the same name.
+            outer = scope
+            while outer is not None:
+                clause = outer.node.withClause
+                if clause:
+                    for cte in clause.ctes:
+                        if cte.ctename == item.relname:
+                            if outer != scope or clause.recursive:
+                                return None
+                            return cte.aliascolnames or cte.ctequery
+                outer = outer.parent.find_nearest(ast.SelectStmt) if outer.parent else None
+        return item
+    return None
+
+
 class _ReadOnlyPolicy(visitors.Visitor):
     """Walk the parse tree and refuse anything outside the read-only policy."""
 
@@ -385,6 +481,8 @@ class _ReadOnlyPolicy(visitors.Visitor):
         # Unqualified names the query relies on search_path to resolve, and
         # the (name, schema) pairs allowed_functions pins them to.
         self.fields: set[str] = set()
+        self.columns: set[tuple[str, str]] = set()
+        self.sample_methods: set[str] = set()
         self.custom_bare: set[str] = set()
         self.bare_functions: set[str] = set()
         self.bare_operators: set[str] = set()
@@ -403,8 +501,23 @@ class _ReadOnlyPolicy(visitors.Visitor):
             raise ReadOnlyQueryError("SELECT INTO is not allowed in read-only mode")
 
     def visit_ColumnRef(self, ancestors, node):
-        if len(node.fields) > 1 and isinstance(node.fields[-1], ast.String):
-            self.fields.add(node.fields[-1].sval)
+        if len(node.fields) < 2 or not isinstance(node.fields[-1], ast.String):
+            return
+        field = node.fields[-1].sval
+        if len(node.fields) in (3, 4):
+            # Schema-qualified references resolve to a relation, never a CTE.
+            path = _relation_path(node.fields[-3].sval, node.fields[-2].sval)
+            self.columns.add((field, path))
+            return
+        source = _field_source(ancestors, node.fields[0].sval)
+        if isinstance(source, tuple) and any(col.sval == field for col in source):
+            return
+        if isinstance(source, ast.SelectStmt) and _projects_column(source, field):
+            return
+        if isinstance(source, ast.RangeVar):
+            self.columns.add((field, _relation_path(source.schemaname, source.relname)))
+            return
+        self.fields.add(field)
 
     def visit_A_Indirection(self, ancestors, node):
         self.fields.update(part.sval for part in node.indirection if isinstance(part, ast.String))
@@ -458,7 +571,7 @@ class _ReadOnlyPolicy(visitors.Visitor):
         self._check_operator([str(part.sval) for part in node.useOp or ()])
 
     def _check_operator(self, parts: list[str]) -> None:
-        if len(parts) > 1 and parts[0] != "pg_catalog":
+        if len(parts) > 1 and parts[-2] != "pg_catalog":
             raise ReadOnlyQueryError(
                 f"Operator {'.'.join(parts)} outside pg_catalog is not allowed in read-only mode"
             )
@@ -468,10 +581,13 @@ class _ReadOnlyPolicy(visitors.Visitor):
     def visit_RangeTableSample(self, ancestors, node):
         parts = [str(part.sval) for part in node.method]
         method = _strip_pg_catalog(parts)
-        if method is None or method.lower() not in _ALLOWED_TABLESAMPLE_METHODS:
+        if method is None or method not in _ALLOWED_TABLESAMPLE_METHODS:
             raise ReadOnlyQueryError(
                 f"TABLESAMPLE method {'.'.join(parts)} is not allowed in read-only mode"
             )
+
+        if len(parts) == 1:
+            self.sample_methods.add(method)
 
     @staticmethod
     def _check_statement(node: ast.Node) -> None:

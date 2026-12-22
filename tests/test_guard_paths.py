@@ -154,7 +154,8 @@ async def test_clickhouse_locked_probe_writable_backend(
     assert output.read_text().splitlines() == ["mode", "1"]
 
 
-async def test_http_locked_profile_transmits_readonly(monkeypatch, tmp_path):
+@pytest.mark.parametrize("query", ["SELECT 1", "EXPLAIN AST SELECT 1"])
+async def test_http_locked_profile_transmits_readonly(monkeypatch, tmp_path, query):
     """Observe actual request targets after driver setting validation."""
     targets = []
     original = HTTPConnection.putrequest
@@ -165,8 +166,55 @@ async def test_http_locked_profile_transmits_readonly(monkeypatch, tmp_path):
 
     monkeypatch.setattr(HTTPConnection, "putrequest", record)
     connector = _connector("python", "readonly_user", "readonlypass")
-    await connector.execute_query("SELECT 1")
+    await connector.execute_query(query)
     assert targets[-1] == ["1"]
     targets.clear()
-    await connector.execute_query_to_file("SELECT 1", tmp_path / "result.tsv")
+    await connector.execute_query_to_file(query, tmp_path / "result.tsv")
     assert targets[-1] == ["1"]
+
+
+@pytest.mark.parametrize("implementation", ["cli", "python"])
+async def test_real_columns_win_over_computed_fields(implementation, tmp_path):
+    connector = _build_postgres_connector(implementation)
+    for query in (
+        "SELECT c.review_label AS n FROM public.review_columns c",
+        "SELECT 1 AS n FROM users TABLESAMPLE SYSTEM (100) LIMIT 1",
+        "SELECT public.review_columns.review_label AS n FROM public.review_columns",
+        "SELECT t.review_label AS n FROM (SELECT review_label FROM review_columns) t",
+        "SELECT c.review_label AS n FROM review_columns c JOIN users u ON c.review_label=u.id",
+        "SELECT v.upper AS n FROM (VALUES (1)) AS v(upper)",
+        "SELECT s.md5 AS n FROM (SELECT 1 AS md5) s",
+        "WITH t AS (SELECT 1 AS review_label) SELECT t.review_label AS n FROM t",
+        "WITH t(md5) AS (VALUES (1)) SELECT t.md5 AS n FROM t",
+    ):
+        assert (await connector.execute_query(query)).splitlines() == ["n", "1"]
+        output = tmp_path / "read.tsv"
+        await connector.execute_query_to_file(query, output)
+        assert output.read_text().splitlines() == ["n", "1"]
+
+    # Evidence about one alias cannot grant the same name elsewhere.
+    for query in (
+        "SELECT c.review_label, u.review_label FROM review_columns c CROSS JOIN users u",
+        "SELECT c.review_label, (SELECT c.review_label FROM users c LIMIT 1) FROM review_columns c",
+        "SELECT c.review_label FROM review_columns c(renamed)",
+        "SELECT public.users.review_label FROM public.users",
+        "SELECT c.review_label FROM (SELECT review_label AS renamed FROM review_columns) c",
+        "WITH review_columns AS (SELECT id FROM users) SELECT c.review_label FROM review_columns c",
+        "SELECT c.review_label, (u).review_label FROM review_columns c CROSS JOIN users u",
+    ):
+        with pytest.raises(ReadOnlyQueryError, match="public.review_label"):
+            await connector.execute_query(query)
+
+
+@pytest.mark.parametrize("implementation", ["cli", "python"])
+async def test_explain_ast_preserves_query_and_tsv_header(implementation, tmp_path):
+    connector = _build_clickhouse_connector(implementation)
+    query = "/* plan */ EXPLAIN AST SELECT format('value {}', 1)"
+    result = await connector.execute_query(query)
+    output = tmp_path / "ast.tsv"
+    await connector.execute_query_to_file(query, output)
+    for text in (result, output.read_text()):
+        assert text.splitlines()[0] == "explain"
+        assert "Function format" in text
+        assert "Identifier Native" not in text
+        assert "Identifier TabSeparatedWithNames" not in text

@@ -21,9 +21,18 @@ from ...utils.ssh_tunnel_cli import CLISSHTunnel
 from ...utils.tsv_formatter import format_tsv_line
 from ..base import BaseConnector
 from .settings import PROBE_QUERY, decide_client_settings, refuses_sent_setting
-from .sql import sanitize_clickhouse_read_only_sql
+from .sql import is_explain_ast, sanitize_clickhouse_read_only_sql
 
 logger = logging.getLogger(__name__)
+
+
+def _use_ast_header(client: Client, query: str) -> bool:
+    # EXPLAIN AST absorbs a trailing FORMAT into the statement being
+    # explained. This HTTP client belongs to one operation, after its probe.
+    if not is_explain_ast(query):
+        return False
+    cast(httpclient.HttpClient, client).headers["X-ClickHouse-Format"] = "TabSeparatedWithNames"
+    return True
 
 
 class _QueryCancellation:
@@ -423,6 +432,8 @@ class ClickHousePythonConnector(BaseConnector):
 
             # Execute query and get result
             try:
+                if _use_ast_header(client, query):
+                    return client.raw_query(query, settings=settings).decode("utf-8").removesuffix("\n")
                 result = client.query(
                     query, column_oriented=False, settings=settings or None
                 )
@@ -494,10 +505,11 @@ class ClickHousePythonConnector(BaseConnector):
 
             # The HTTP client returns a file-like response; cast for closing().
             try:
+                fmt = None if _use_ast_header(client, query) else "TabSeparatedWithNames"
                 raw_stream = cast(
                     IOBase,
                     client.raw_stream(
-                        query, fmt="TabSeparatedWithNames", settings=settings or None
+                        query, fmt=fmt, settings=settings or None
                     ),
                 )
             except ClickHouseError as exc:
