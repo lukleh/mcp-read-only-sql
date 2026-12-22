@@ -17,6 +17,9 @@ This test suite is organized by functionality to clearly test the core security 
 
 ## Security Tests
 
+### End to end
+- **test_e2e_read_only.py** - The main proof for guard changes: the real server process over MCP against the live databases, both implementations, direct and over SSH, with full state comparison. Add new bypasses here first and keep unit tests for parser edge cases
+
 ### Layer 1: Client-side statement policy
 - **test_sql_guard_postgresql.py** - The PostgreSQL parse-tree allow-list: accepted shapes, refused statements and functions, `allowed_functions`
 - **test_clickhouse_sql.py** - Native read commands, quoting, statement boundaries and output control

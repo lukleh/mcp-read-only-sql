@@ -76,6 +76,13 @@ _EXCLUDED_FUNCTIONS = frozenset(
         "pg_current_xact_id",
         "ts_rewrite",
         "txid_current",
+        # These run their own SQL, whose bare operators the shadow check
+        # never sees.
+        *(
+            f"{scope}_to_{kind}"
+            for scope in ("table", "schema", "database")
+            for kind in ("xml", "xmlschema", "xml_and_xmlschema")
+        ),
     }
 )
 
@@ -139,6 +146,23 @@ _BETWEEN_OPERATORS = {
     enums.A_Expr_Kind.AEXPR_BETWEEN_SYM: (">=", "<="),
     enums.A_Expr_Kind.AEXPR_NOT_BETWEEN: ("<", ">"),
     enums.A_Expr_Kind.AEXPR_NOT_BETWEEN_SYM: ("<", ">"),
+}
+
+# Dedicated syntax in the bundled grammar, but an ordinary call resolved through
+# search_path on servers that predate it.
+_SYNTAX_FUNCTIONS = {
+    "JsonArrayAgg": "json_arrayagg",
+    "JsonArrayConstructor": "json_array",
+    "JsonObjectAgg": "json_objectagg",
+    "JsonParseExpr": "json",
+    "JsonScalarExpr": "json_scalar",
+    "JsonSerializeExpr": "json_serialize",
+    "MergeSupportFunc": "merge_action",
+}
+_JSON_FUNCTIONS = {
+    enums.JsonExprOp.JSON_EXISTS_OP: "json_exists",
+    enums.JsonExprOp.JSON_QUERY_OP: "json_query",
+    enums.JsonExprOp.JSON_VALUE_OP: "json_value",
 }
 
 _STATEMENT_LABELS = {
@@ -491,6 +515,13 @@ class _ReadOnlyPolicy(visitors.Visitor):
     def _visit_node(self, ancestors, node):
         if isinstance(node, ast.Node) and type(node).__name__.endswith("Stmt"):
             self._check_statement(node)
+        name = _SYNTAX_FUNCTIONS.get(type(node).__name__)
+        if name is not None:
+            self.bare_functions.add(name)
+
+    def visit_JsonFuncExpr(self, ancestors, node):
+        if node.op in _JSON_FUNCTIONS:
+            self.bare_functions.add(_JSON_FUNCTIONS[node.op])
 
     def visit_SelectStmt(self, ancestors, node):
         if node.lockingClause:

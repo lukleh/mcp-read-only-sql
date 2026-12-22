@@ -141,7 +141,8 @@ class TestTransaction:
         (conn,) = connections
         assert conn.autocommit is False, "psycopg2 must open a transaction"
         first, *rest = _executed(log)
-        assert first.startswith("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ")
+        assert first.startswith("SET TRANSACTION READ ONLY; ")
+        assert "SET LOCAL standard_conforming_strings = on; " in first
         assert first.endswith(str(int(postgres_config.query_timeout * 1000)))
         assert rest[-1] == "SELECT 1"
         assert log[-2:] == [("rollback",), ("close_connection",)]

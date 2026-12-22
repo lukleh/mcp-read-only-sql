@@ -253,6 +253,7 @@ class PostgreSQLPythonConnector(BaseConnector):
                     cancellation.check()
                 cursor.execute(
                     "SET TRANSACTION READ ONLY; "
+                    "SET LOCAL standard_conforming_strings = on; "
                     f"SET LOCAL statement_timeout = {statement_timeout_ms}"
                 )
                 self._reject_shadowed_names(cursor, shadow_query)

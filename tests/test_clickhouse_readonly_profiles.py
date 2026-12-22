@@ -383,7 +383,15 @@ class TestCLIProbe:
     async def test_statement_refusal_never_reruns_without_readonly(
         self, clickhouse_config, monkeypatch
     ):
-        """A refusal caused by the statement's own SETTINGS clause is final."""
+        """A refusal caused by the statement's own SETTINGS clause is final.
+
+        The client check normally refuses the clause; bypass it to isolate
+        the connector's handling of the server's answer.
+        """
+        monkeypatch.setattr(
+            "mcp_read_only_sql.connectors.clickhouse.cli.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
+        )
         commands = _fake_clickhouse_client(
             monkeypatch, [_probe(NORMAL_PROFILE), _fail(STATEMENT_REFUSAL)]
         )
@@ -638,6 +646,10 @@ class TestPythonProbe:
         captured = {}
         _fake_get_client(
             monkeypatch, captured, [NORMAL_PROFILE], refuse=STATEMENT_REFUSAL
+        )
+        monkeypatch.setattr(
+            "mcp_read_only_sql.connectors.clickhouse.python.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
         )
         connector = ClickHousePythonConnector(clickhouse_config)
 

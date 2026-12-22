@@ -40,7 +40,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                 parser_compatible = False
             i += 1
         elif query.startswith(("--", "//", "#!", "# "), i):
-            while i < len(query) and query[i] not in "\r\n":
+            # A carriage return does not end a ClickHouse line comment.
+            while i < len(query) and query[i] != "\n":
                 i += 1
         elif query.startswith("/*", i):
             depth = 1
@@ -167,6 +168,54 @@ def _require_read_statement(tokens: list[_Token]) -> None:
     raise ReadOnlyQueryError("Unknown or prohibited ClickHouse command. Only read-only queries are allowed")
 
 
+_PARALLEL_WITH_MODIFIERS = {"TOTALS", "ROLLUP", "CUBE", "FILL", "TIES"}
+_AFTER_SETTINGS_COLUMN = frozenset({
+    "SELECT", "FROM", "AS", "ASC", "DESC", "NULLS", "IS", "IN", "NOT", "AND", "OR", "LIKE",
+    "ILIKE", "REGEXP", "BETWEEN", "THEN", "WHEN", "ELSE", "END", "LIMIT", "OFFSET", "FETCH",
+    "ORDER", "GROUP", "HAVING", "QUALIFY", "WINDOW", "WHERE", "PREWHERE", "SAMPLE", "FINAL",
+    "UNION", "EXCEPT", "INTERSECT", "ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
+    "CROSS", "ANY", "ALL", "ASOF", "SEMI", "ANTI", "GLOBAL", "ARRAY", "PASTE", "DIV", "MOD",
+    "COLLATE", "WITH", "FORMAT", "INTO", "SETTINGS",
+})
+
+
+def _starts_settings_clause(tokens: list[_Token], i: int) -> bool:
+    """Tell a SETTINGS clause at ``i`` from a column, table or SHOW SETTINGS."""
+    end = _Token("symbol", "", 0)
+    after = [*tokens[i + 1:i + 2], end][0]
+    if tokens[0].value == "SHOW" and (
+        i == 1 or i == 2 and tokens[1].value in {"CHANGED", "CREATE"}
+    ):
+        return False
+    # A name before the dot qualifies a column. A number such as "1." does not.
+    if i >= 2 and tokens[i - 1].value == "." and not tokens[i - 2].value[:1].isdigit():
+        return False
+    if after.kind == "word" and after.value in _AFTER_SETTINGS_COLUMN:
+        # A setting may share its name with a keyword, and the clause may list
+        # bare names first: "SETTINGS final, readonly = 0".
+        rest = tokens[i + 2:]
+        while len(rest) > 1 and rest[0].value in {",", "."} and rest[1].kind in {"word", "identifier"}:
+            rest = rest[2:]
+        return bool(rest) and rest[0].value == "="
+    return after.kind in {"word", "identifier"}
+
+
+def _refuse_nested_commands(tokens: list[_Token]) -> None:
+    """Refuse a second PARALLEL WITH statement and query-level SETTINGS.
+
+    The server may run the second statement even when it reports an error.
+    Older servers let SETTINGS in a subquery turn readonly off.
+    """
+    for i, token in enumerate(tokens):
+        after, then = [*(t.value for t in tokens[i + 1:i + 3]), "", ""][:2]
+        if token.value == "PARALLEL" and after == "WITH" and then not in _PARALLEL_WITH_MODIFIERS:
+            raise ReadOnlyQueryError("ClickHouse PARALLEL WITH is not allowed in read-only mode")
+        if token.value == "SETTINGS" and _starts_settings_clause(tokens, i):
+            raise ReadOnlyQueryError(
+                "ClickHouse SETTINGS clauses are not allowed; quote an identifier named SETTINGS"
+            )
+
+
 def is_explain_ast(query: str) -> bool:
     """Identify validated EXPLAIN AST queries, including leading comments."""
     if "explain" not in query.lower():
@@ -249,4 +298,5 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             raise ReadOnlyQueryError(
                 "ClickHouse FORMAT clauses are not allowed; results use TabSeparatedWithNames"
             )
+    _refuse_nested_commands(tokens)
     return stripped

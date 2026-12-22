@@ -19,17 +19,21 @@ extensions affect the remaining behavior.
   connection by `allowed_functions`. Operators and `TABLESAMPLE` methods
   outside `pg_catalog` are refused too. This is the layer that stops what a
   read-only transaction does not.
-- CLI: `psql --single-transaction` opens the transaction and the command
-  string starts with `SET TRANSACTION READ ONLY;` before the sanitized single
-  statement. `psql` always runs with `-v ON_ERROR_STOP=1` and
+- CLI: `psql --single-transaction` opens the transaction. A first `-c` string
+  sends `SET TRANSACTION READ ONLY;` and pins `client_encoding`,
+  `standard_conforming_strings` and `statement_timeout`. The sanitized single
+  statement follows in its own `-c` string, because PostgreSQL parses a whole
+  string before running any of it. `psql` always runs with `-v ON_ERROR_STOP=1` and
   `PGOPTIONS=-c default_transaction_read_only=on`. Output is read with `-q`
   and `--csv` (tab separator), so stdout carries only the header and the
   rows, fields containing a tab, a quote or a line break are quoted, and no
   line is filtered client-side.
 - Python: psycopg2 runs every statement inside one transaction whose first
-  statement is `SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ...`,
-  followed by the shadow-name check and then the query, the same shape as
-  the CLI. Nothing is session state, so a transaction pooler that hands
+  statement is `SET TRANSACTION READ ONLY; SET LOCAL
+  standard_conforming_strings = on; SET LOCAL statement_timeout = ...`,
+  followed by the shadow-name check and then the query. psycopg2 encodes the
+  query with the session encoding, so that setting needs no pin. Nothing is
+  session state, so a transaction pooler that hands
   consecutive statements to different server connections cannot separate
   the guard from the query. The connection also asks for
   `options='-c default_transaction_read_only=on'` at startup and, like the
@@ -139,7 +143,8 @@ fewer settings.
 | SELECT, WITH … SELECT, FROM, VALUES, SHOW, DESCRIBE, DESC, EXISTS, read EXPLAIN | Accept supported syntax and reserve result formatting | `test_clickhouse_sql.py`, live examples in `test_guard_paths.py` |
 | INSERT, ALTER mutations, OPTIMIZE, CREATE, DROP, TRUNCATE, access management | Reject before connecting | `test_clickhouse_blocks_commands_before_connecting` and live server subset below |
 | SYSTEM, KILL, SET, USE, BACKUP, RESTORE, CHECK TABLE and unknown commands | Reject before connecting | Command policy tests in `test_security_readonly.py` and `test_clickhouse_sql.py` |
-| Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py` |
+| Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
+| PARALLEL WITH, SETTINGS clauses at any depth | Reject before connecting | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
 
 The [server permissions reference](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries)
 documents exceptions including backups and cancellation of one's own queries.
@@ -148,6 +153,13 @@ can restore missing checksums. Restrict the login independently.
 
 ## Live evidence
 
+- `tests/test_e2e_read_only.py` starts the real server process, speaks MCP to
+  it over stdio and covers both databases and both implementations, directly
+  and through the SSH bastion. It runs everyday reads with exact results, the
+  statement lists, and crafted attempts to get past the guard. Data, schema,
+  grants, container files and an unrelated running query are compared before
+  and after through the database's own client. It also covers PostgreSQL role
+  settings, ClickHouse login profiles and timeouts.
 - `tests/test_security_readonly_integration.py` isolates the database layer by
   disabling only client statement checks in tests. It checks PostgreSQL
   transaction refusals and ClickHouse read-only errors for the fixture lists

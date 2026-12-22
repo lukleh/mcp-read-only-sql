@@ -387,3 +387,86 @@ def test_native_read_commands_are_preserved(query):
 def test_output_format_after_a_legitimate_format_identifier_is_refused(query):
     with pytest.raises(ReadOnlyQueryError, match="FORMAT"):
         sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("comment", ["--", "// ", "# ", "#!"])
+@pytest.mark.parametrize("command", [
+    "KILL QUERY WHERE 1", "BACKUP TABLE t TO Memory('b')",
+    "REVOKE SELECT ON *.* FROM u", "RESTORE TABLE t FROM Memory('b')",
+])
+def test_carriage_return_does_not_end_a_line_comment(comment, command):
+    with pytest.raises(ReadOnlyQueryError, match="read-only"):
+        sanitize_clickhouse_read_only_sql(f"{comment} x\rSELECT 1\n{command}")
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("query", "reason"), [
+    ("SELECT 1 INTO -- x\ry\n OUTFILE '/tmp/x'", "INTO OUTFILE"),
+    ("SELECT 1 -- x\r'\n; SELECT 2 -- '", "Multiple SQL statements"),
+    ("SELECT 1 -- x\r'\n FORMAT JSON -- '", "FORMAT"),
+    ("-- x\rSELECT 1", "must not be empty"),
+])
+def test_carriage_return_cannot_hide_output_or_statements(query, reason):
+    with pytest.raises(ReadOnlyQueryError, match=reason):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("query", [
+    "SELECT 1 PARALLEL WITH ALTER DATABASE d MODIFY COMMENT 'x'",
+    "SELECT 1 parallel/**/with REVOKE SELECT ON *.* FROM u",
+    "SHOW TABLES PARALLEL WITH UNDROP TABLE t",
+    "EXPLAIN SELECT 1 PARALLEL WITH BACKUP TABLE t TO Memory('b')",
+    "SELECT 1 PARALLEL WITH SELECT 2",
+])
+def test_parallel_with_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="PARALLEL WITH"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM (SELECT getSetting('readonly') SETTINGS readonly=0)",
+    "SELECT * FROM (SELECT 1 settings `readonly` = 0)",
+    'SELECT * FROM (SELECT 1 SETTINGS "readonly" = 0)',
+    "SELECT * FROM (SELECT 1 SETTINGS/**/max_threads = 1, readonly = 0)",
+    "SELECT * FROM (SELECT 1 SETTINGS allow_ddl)",
+    "SELECT * FROM (SELECT 1 SETTINGS limit=5, readonly=0)",
+    "SELECT * FROM (SELECT 1 SETTINGS limit, readonly=0)",
+    "SELECT * FROM (SELECT 1 SETTINGS offset = 0, readonly=0)",
+    "SELECT * FROM (SELECT 1 SETTINGS final, readonly=0)",
+    "SELECT * FROM (SELECT 1 SETTINGS any, desc, a.b, `readonly`=0)",
+    "SELECT * FROM (SELECT 1 SETTINGS desc=1, readonly=0)",
+    "SELECT * FROM (SELECT 1. SETTINGS readonly=0)",
+    "SELECT * FROM (SELECT 1e5. SETTINGS readonly=0)",
+    "SHOW TABLES WHERE (SELECT 1 SETTINGS readonly=0) = 1",
+    "SHOW TABLES WHERE (SELECT 1 AS create SETTINGS readonly=0) = 1",
+    "WITH a AS (SELECT 1 SETTINGS readonly=0) SELECT * FROM a",
+    "SELECT 1 SETTINGS max_threads = 1",
+])
+def test_settings_clause_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="SETTINGS"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT s.name FROM system.settings s WHERE s.changed",
+    "SELECT name FROM system.settings WHERE changed",
+    "SHOW SETTINGS LIKE 'max%'", "SHOW SETTINGS PROFILES",
+    "SHOW CREATE SETTINGS PROFILE default",
+    "SHOW CHANGED SETTINGS ILIKE '%thread%'", "SELECT s.1 FROM t",
+    "SELECT * FROM settings FINAL", "SELECT * FROM settings LIMIT 5 OFFSET 1",
+    "SELECT a FROM t ORDER BY settings DESC, a", "SELECT a FROM t WHERE settings AND a = 1",
+    "SELECT CASE WHEN a THEN settings END, a FROM t",
+    "SELECT settings FROM t", "SELECT settings, 1 FROM t", "SELECT 1 AS settings",
+    "SELECT * FROM t WHERE settings = 'a' ORDER BY settings DESC",
+    "SELECT settings['x'] FROM t", "SELECT 'SETTINGS readonly=0'",
+    "SELECT `settings` x FROM t", "SELECT 1 -- SETTINGS readonly=0",
+    "SELECT parallel FROM t", "SELECT 'PARALLEL WITH DROP TABLE t'",
+    "SELECT parallel, count() FROM t GROUP BY parallel WITH TOTALS",
+    "SELECT parallel FROM t ORDER BY parallel WITH FILL",
+    "-- note\r\nSELECT 1", "SELECT 1, -- note\r\n 2", "SELECT 1\r\nFROM t\r\n",
+])
+def test_settings_parallel_and_crlf_reads_are_preserved(query):
+    assert sanitize_clickhouse_read_only_sql(query) == query.strip()

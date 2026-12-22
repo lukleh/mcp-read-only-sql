@@ -436,3 +436,31 @@ def test_wildcard_alias_is_not_proof_of_a_column(projection):
     query = f"SELECT s.review_label FROM (SELECT {projection} AS review_label FROM users u) s"
     sql = postgresql_shadow_query(query)
     assert sql and "'review_label'" in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("scope", ["table", "schema", "database"])
+@pytest.mark.parametrize("kind", ["xml", "xmlschema", "xml_and_xmlschema"])
+@pytest.mark.parametrize("prefix", ["", "pg_catalog."])
+def test_xml_export_functions_that_run_sql_are_refused(scope, kind, prefix):
+    with pytest.raises(ReadOnlyQueryError, match="excluded"):
+        sanitize_postgresql_read_only_sql(f"SELECT {prefix}{scope}_to_{kind}('x', true, false, '')")
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("expression", "name"), [
+    ("json_value('{}', '$.a')", "json_value"),
+    ("json_query('{}', '$.a')", "json_query"),
+    ("json_exists('{}', '$.a')", "json_exists"),
+    ("json('{}')", "json"),
+    ("json_scalar(1)", "json_scalar"),
+    ("json_serialize('{}')", "json_serialize"),
+    ("json_array(1)", "json_array"),
+    ("json_arrayagg(1)", "json_arrayagg"),
+    ("json_objectagg('k': 1)", "json_objectagg"),
+    ("merge_action()", "merge_action"),
+])
+def test_sql_json_syntax_is_checked_for_older_servers(expression, name):
+    """Before these names became syntax, search_path resolved them."""
+    sql = postgresql_shadow_query(f"SELECT {expression}")
+    assert sql and f"ARRAY['{name}']::pg_catalog.name[]" in sql
