@@ -15,8 +15,10 @@ programs, write server files, or signal other backends through ordinary
 function calls; this layer refuses the plain forms of those. Because bare
 names resolve through ``search_path``, ``postgresql_shadow_query`` adds a
 server-side check that no bare function or operator the query uses has a
-non-``pg_catalog`` definition visible to the session. Neither layer can see
-inside views, user-defined types, or casts that already exist in the database.
+non-``pg_catalog`` definition visible to the session. The same check covers
+field notation: ``(value).name`` and ``alias.name`` call ``name(value)`` when
+the value has no such column, which only the server can decide. Neither layer
+can see inside views, user-defined types, or casts that already exist in the database.
 """
 
 from __future__ import annotations
@@ -43,11 +45,13 @@ __all__ = [
 # to something outside pg_catalog; the CLI connector recognizes it in stderr.
 SHADOW_GUARD_PREFIX = "Read-only guard:"
 SHADOW_GUARD_SUFFIX = (
-    "shadow a name this query uses through search_path; qualify explicit functions as "
+    "can be reached by a name this query uses; qualify explicit functions as "
     "pg_catalog.<name>(...) or operators as OPERATOR(pg_catalog.<operator>), "
     "or list trusted functions in allowed_functions. For implicit comparisons "
     "(BETWEEN, IN, CASE, JOIN USING/NATURAL), configure the login role search_path "
-    "without the reported schema"
+    "without the reported schema. For field notation, (value).name or alias.name "
+    "can call the reported function: use another name, or select the column without "
+    "its table alias"
 )
 
 
@@ -126,6 +130,8 @@ _ALLOWED_VOLATILE_FUNCTIONS = frozenset(
 PG_CATALOG_ALLOWED_FUNCTIONS: frozenset[str] = (
     PG_CATALOG_NON_VOLATILE_FUNCTIONS | _ALLOWED_VOLATILE_FUNCTIONS
 ) - _EXCLUDED_FUNCTIONS
+
+_CERTAIN_COLUMN = "true"
 
 _ALLOWED_TABLESAMPLE_METHODS = frozenset({"system", "bernoulli"})
 
@@ -218,6 +224,12 @@ def postgresql_shadow_query(
     explains qualification for explicit calls and operators, or search_path
     changes for syntax that introduces implicit comparisons.
 
+    Field notation is checked too. PostgreSQL reads ``(value).name`` and
+    ``alias.name`` as ``name(value)`` when the value has no such column, so
+    the statement also lists every visible function, ``pg_catalog`` included,
+    that such a name could call and the allow-list does not cover. A name that
+    is certain to be a column of its alias is left out.
+
     ``allowed_functions`` entries are treated by spelling. A bare entry means
     "whatever this name resolves to" and is exempt. A ``schema.name`` entry
     pins the bare call to that schema: a definition in any other visible
@@ -225,7 +237,8 @@ def postgresql_shadow_query(
     """
 
     _, policy = _analyze(query, allowed_functions)
-    if not policy.bare_functions and not policy.bare_operators:
+    field_functions = policy.field_functions()
+    if not (policy.bare_functions or policy.bare_operators or field_functions):
         return None
     parts = []
     if policy.bare_functions:
@@ -257,6 +270,28 @@ def postgresql_shadow_query(
             f"WHERE o.oprname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.bare_operators)}) "
             "AND n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
             "AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true))"
+        )
+    if field_functions:
+        exempt = "".join(
+            " AND NOT (p.proname OPERATOR(pg_catalog.=) "
+            f"{_literal(name)} AND {condition})"
+            for name, conditions in sorted(field_functions.items())
+            for condition in conditions
+        )
+        # A single argument can call any function whose other parameters all
+        # have defaults, and a variadic one.
+        parts.append(
+            "SELECT pg_catalog.quote_ident(n.nspname) OPERATOR(pg_catalog.||) '.' "
+            "OPERATOR(pg_catalog.||) pg_catalog.quote_ident(p.proname) OPERATOR(pg_catalog.||) '(' "
+            "OPERATOR(pg_catalog.||) pg_catalog.pg_get_function_identity_arguments(p.oid) "
+            "OPERATOR(pg_catalog.||) ') via field notation' AS shadow "
+            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n "
+            "ON n.oid OPERATOR(pg_catalog.=) p.pronamespace "
+            f"WHERE p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(set(field_functions))}) "
+            "AND p.pronargs OPERATOR(pg_catalog.>=) 1 "
+            "AND (p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults) OPERATOR(pg_catalog.<=) 1 "
+            "AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true))"
+            + exempt
         )
     return " UNION ALL ".join(parts)
 
@@ -354,6 +389,111 @@ class _ReadOnlyPolicy(visitors.Visitor):
         self.bare_functions: set[str] = set()
         self.bare_operators: set[str] = set()
         self.pinned_schemas: set[tuple[str, str]] = set()
+        # Names used in field notation as (alias, name); alias is None when
+        # the value is an expression. What each alias and CTE name stands for
+        # is collected over the whole statement, ignoring scope: a name counts
+        # as a column only if every candidate has it.
+        self._fields: set[tuple[str | None, str]] = set()
+        self._range_items: dict[str, list[ast.Node | None]] = {}
+        # An item without an alias, such as FROM unnest(...), gets a name from
+        # PostgreSQL that is not in the tree, so no alias can be trusted.
+        self._unnamed_item = False
+        self._ctes: dict[str, list[ast.CommonTableExpr]] = {}
+
+    def field_functions(self) -> dict[str, list[str]]:
+        """Names field notation may resolve to a function, with SQL exemptions.
+
+        Each value lists conditions on ``pg_proc p`` and ``pg_namespace n``
+        under which a function of that name is acceptable.
+        """
+        columns: dict[str, list[str] | None] = {}
+        for alias, name in self._fields:
+            if name in self._extra_bare:
+                continue
+            condition = self._column_condition(alias, name)
+            if condition == _CERTAIN_COLUMN:
+                continue
+            known = columns.setdefault(name, [])
+            if condition is None:
+                columns[name] = None
+            elif known is not None:
+                known.append(condition)
+        result = {}
+        for name, conditions in columns.items():
+            exemptions = [
+                f"n.nspname OPERATOR(pg_catalog.=) {_literal(schema)}"
+                for schema in sorted(self._pinned.get(name, ()))
+            ]
+            if name in PG_CATALOG_ALLOWED_FUNCTIONS:
+                exemptions.append("n.nspname OPERATOR(pg_catalog.=) 'pg_catalog'")
+            if conditions:
+                exemptions.append(" AND ".join(sorted(set(conditions))))
+            result[name] = exemptions
+        return result
+
+    def _column_condition(self, alias: str | None, name: str) -> str | None:
+        """When ``alias.name`` is a column, as SQL; None if that is unknown.
+
+        PostgreSQL prefers a column over a function, so a proven column cannot
+        call anything. ``_CERTAIN_COLUMN`` needs no server lookup.
+        """
+        items = self._range_items.get(alias) if alias is not None else None
+        if not items or self._unnamed_item:
+            return None
+        conditions = set()
+        for item in items:
+            names = _alias_columns(getattr(item, "alias", None))
+            if name in names:
+                continue
+            if names:
+                # The list may have renamed the column this name refers to.
+                return None
+            if isinstance(item, ast.RangeSubselect):
+                if name not in _output_columns(item.subquery):
+                    return None
+            elif isinstance(item, ast.RangeVar):
+                ctes = () if item.schemaname else self._ctes.get(item.relname, ())
+                for cte in ctes:
+                    listed = {str(c.sval) for c in cte.aliascolnames or ()}
+                    if name not in (listed or _output_columns(cte.ctequery)):
+                        return None
+                conditions.add(_table_column_condition(item, name, bool(ctes)))
+            else:
+                return None
+        return " AND ".join(sorted(conditions)) if conditions else _CERTAIN_COLUMN
+
+    def _add_range_item(self, node: ast.Node | None, name: str) -> None:
+        self._range_items.setdefault(name, []).append(node)
+
+    def visit_RangeVar(self, ancestors, node):
+        self._add_range_item(
+            node, node.alias.aliasname if node.alias else node.relname
+        )
+
+    def visit_RangeSubselect(self, ancestors, node):
+        if node.alias:
+            self._add_range_item(node, node.alias.aliasname)
+        else:
+            self._unnamed_item = True
+
+    visit_RangeFunction = visit_RangeSubselect
+    visit_RangeTableFunc = visit_RangeSubselect
+    visit_JsonTable = visit_RangeSubselect
+
+    def visit_CommonTableExpr(self, ancestors, node):
+        self._ctes.setdefault(node.ctename, []).append(node)
+
+    def visit_ColumnRef(self, ancestors, node):
+        # A lone name is only ever a column or a whole row.
+        if len(node.fields) > 1 and isinstance(node.fields[-1], ast.String):
+            table = str(node.fields[-2].sval)
+            self._fields.add((table, str(node.fields[-1].sval)))
+
+    def visit_A_Indirection(self, ancestors, node):
+        # Every step of (value).a.b[1].c can be a call, not only the last.
+        for step in node.indirection:
+            if isinstance(step, ast.String):
+                self._fields.add((None, str(step.sval)))
 
     def _visit_node(self, ancestors, node):
         if isinstance(node, ast.Node) and type(node).__name__.endswith("Stmt"):
@@ -397,6 +537,11 @@ class _ReadOnlyPolicy(visitors.Visitor):
     def visit_JoinExpr(self, ancestors, node):
         if node.usingClause or node.isNatural:
             self.bare_operators.add("=")
+        if node.alias:
+            self._add_range_item(node, node.alias.aliasname)
+        if node.join_using_alias:
+            # Exposes only the USING columns; treat its columns as unknown.
+            self._add_range_item(None, node.join_using_alias.aliasname)
 
     def visit_CaseExpr(self, ancestors, node):
         if node.arg is not None:
@@ -445,6 +590,48 @@ class _ReadOnlyPolicy(visitors.Visitor):
             f"{label} statements are not allowed in read-only mode "
             "(only SELECT, EXPLAIN and SHOW are accepted)"
         )
+
+
+def _alias_columns(alias: ast.Alias | None) -> set[str]:
+    return {str(name.sval) for name in (alias.colnames if alias else None) or ()}
+
+
+def _output_columns(query: ast.Node | None) -> set[str]:
+    """Column names a sub-select certainly exposes; unknown ones are left out."""
+    if not isinstance(query, ast.SelectStmt):
+        return set()
+    while query.larg is not None:
+        query = query.larg
+    names = set()
+    for target in query.targetList or ():
+        if target.name:
+            names.add(target.name)
+        elif isinstance(target.val, ast.ColumnRef) and isinstance(
+            target.val.fields[-1], ast.String
+        ):
+            names.add(str(target.val.fields[-1].sval))
+    return names
+
+
+def _table_column_condition(table: ast.RangeVar, column: str, may_be_cte: bool) -> str:
+    """SQL that holds when the server's ``table`` has ``column``.
+
+    With ``may_be_cte`` the name may not be a table at all, which is fine: the
+    caller has already checked the CTE it stands for.
+    """
+    path = ".".join(
+        '"' + part.replace('"', '""') + '"'
+        for part in (table.schemaname, table.relname)
+        if part
+    )
+    regclass = f"pg_catalog.to_regclass({_literal(path)})"
+    condition = (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a "
+        f"WHERE a.attrelid OPERATOR(pg_catalog.=) {regclass} "
+        f"AND a.attname OPERATOR(pg_catalog.=) {_literal(column)} "
+        "AND NOT a.attisdropped)"
+    )
+    return f"({regclass} IS NULL OR {condition})" if may_be_cte else condition
 
 
 def _strip_pg_catalog(parts: list[str]) -> str | None:

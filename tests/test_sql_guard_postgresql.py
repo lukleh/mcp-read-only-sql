@@ -409,6 +409,72 @@ def test_shadow_query_quotes_names():
 
 
 @pytest.mark.security
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (1).danger",
+        "SELECT ('x'::text).danger.length",
+        "SELECT (ARRAY['x'])[1].danger",
+        "SELECT e.danger FROM unnest(ARRAY['x']) AS e",
+        "SELECT unnest.danger FROM unnest(ARRAY['x'])",
+        "SELECT 1 FROM t ORDER BY (t.a).danger",
+        "EXPLAIN ANALYZE SELECT (1).danger",
+        # Decoys: another item of the same name does have the column.
+        (
+            "SELECT unnest.danger, (SELECT 1 FROM (SELECT 1 AS danger) AS unnest) "
+            "FROM unnest(ARRAY['x'])"
+        ),
+        (
+            "SELECT e.danger, (SELECT 1 FROM (SELECT 1 AS danger) AS e) "
+            "FROM unnest(ARRAY['x']) AS e"
+        ),
+        "SELECT e.danger FROM (SELECT 1 AS other) AS e",
+        "SELECT e.danger FROM (SELECT 1 AS danger) AS e(renamed)",
+        "WITH c AS (SELECT 1 AS other) SELECT c.danger FROM c",
+        "WITH c(renamed) AS (SELECT 1 AS danger) SELECT c.danger FROM c",
+        "SELECT u.danger FROM a JOIN b USING (id) AS u",
+    ],
+)
+def test_shadow_query_checks_field_notation_without_exemption(query):
+    sql = postgresql_shadow_query(query)
+    assert sql is not None
+    assert "'danger'" in sql and "via field notation" in sql
+    assert "p.proname OPERATOR(pg_catalog.=) 'danger'" not in sql
+    assert " = " not in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT danger FROM t",
+        "SELECT e.danger FROM pg_catalog.unnest(ARRAY['x']) AS e(danger)",
+        "SELECT s.danger FROM (SELECT 1 AS danger) AS s",
+        "SELECT s.danger FROM (SELECT danger FROM t UNION SELECT 2) AS s",
+        "WITH c(danger) AS (SELECT 1) SELECT x.danger FROM c AS x(danger)",
+    ],
+)
+def test_shadow_query_skips_field_notation_that_is_certainly_a_column(query):
+    assert postgresql_shadow_query(query) is None
+
+
+@pytest.mark.security
+def test_shadow_query_exempts_table_columns_and_allowed_functions():
+    sql = postgresql_shadow_query('SELECT x.danger FROM "My""s".t AS x')
+    assert sql is not None
+    assert """pg_catalog.to_regclass('"My""s"."t"')""" in sql
+    assert "a.attname OPERATOR(pg_catalog.=) 'danger'" in sql
+
+    assert postgresql_shadow_query("SELECT (1).danger", ["danger"]) is None
+    sql = postgresql_shadow_query("SELECT (1).danger", ["public.danger"])
+    assert sql is not None
+    assert "'danger' AND n.nspname OPERATOR(pg_catalog.=) 'public')" in sql
+    sql = postgresql_shadow_query("SELECT ('x'::text).length")
+    assert sql is not None
+    assert "'length' AND n.nspname OPERATOR(pg_catalog.=) 'pg_catalog')" in sql
+
+
+@pytest.mark.security
 def test_shadow_guard_block_raises_with_the_marker():
     block = postgresql_shadow_guard_block("SELECT 'x' AS shadow")
     assert block.startswith("DO $readonly_guard$")

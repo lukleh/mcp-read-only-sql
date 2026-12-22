@@ -172,6 +172,92 @@ async def test_postgres_real_refuses_names_shadowed_on_search_path(
 @pytest.mark.security
 @pytest.mark.docker
 @pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query,function",
+    [
+        ("SELECT (0).pg_terminate_backend", "pg_catalog.pg_terminate_backend("),
+        ("SELECT ('/etc/hostname'::text).pg_read_file", "pg_catalog.pg_read_file(text)"),
+        (
+            "SELECT e.pg_read_file FROM unnest(ARRAY['/etc/hostname']) AS e",
+            "pg_catalog.pg_read_file(text)",
+        ),
+        (
+            (
+                "SELECT unnest.pg_read_file, "
+                "(SELECT 1 FROM (SELECT 1 AS pg_read_file) AS unnest) "
+                "FROM unnest(ARRAY['/etc/hostname'])"
+            ),
+            "pg_catalog.pg_read_file(text)",
+        ),
+        ("SELECT ('/etc/hostname'::text).pg_read_file.length", "pg_catalog.pg_read_file(text)"),
+        ("SELECT ('select null::tsvector'::text).ts_stat", "pg_catalog.ts_stat("),
+        ("SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+        ("SELECT ('x'::text).field_default", "public.field_default(text, integer)"),
+        ("SELECT u.user_secret FROM users u", "public.user_secret("),
+        ("SELECT ('x'::text).md5", "public.md5(text)"),
+        ("EXPLAIN ANALYZE SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+    ],
+)
+async def test_postgres_real_refuses_functions_called_through_field_notation(
+    implementation, query, function
+):
+    connector = _build_postgres_connector(implementation)
+    await _verify_connection(connector, "PostgreSQL")
+
+    with pytest.raises(ReadOnlyQueryError) as exc_info:
+        await connector.execute_query(query)
+    assert function in str(exc_info.value)
+    assert "via field notation" in str(exc_info.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        # public.username(users) exists, but a real column always wins.
+        "SELECT u.username FROM users u ORDER BY u.id",
+        "SELECT users.username FROM public.users",
+        "WITH c AS (SELECT u.username FROM users u) SELECT c.username FROM c",
+        "SELECT s.username FROM (SELECT username FROM users) s",
+        "SELECT ('x'::text).length",
+        "SELECT (u).email FROM users u",
+        "SELECT c.relname, c.oid, c.ctid FROM pg_catalog.pg_class c LIMIT 1",
+    ],
+)
+async def test_postgres_real_field_notation_check_keeps_columns_working(
+    implementation, query
+):
+    connector = _build_postgres_connector(implementation)
+    await _verify_connection(connector, "PostgreSQL")
+
+    result = await connector.execute_query(query)
+    assert len(result.splitlines()) > 1
+    assert "called" not in result
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+async def test_postgres_real_allowed_function_works_through_field_notation(
+    implementation,
+):
+    connector = _build_postgres_connector(implementation)
+    await _verify_connection(connector, "PostgreSQL")
+    config = make_connection(
+        {**POSTGRES_BASE_CONFIG, "allowed_functions": ["public.field_probe"]}
+    )
+    result = await type(connector)(config).execute_query("SELECT ('x'::text).field_probe")
+    assert "called" in result
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
 async def test_postgres_real_overload_of_catalog_name_is_refused_conservatively(
     implementation,
 ):

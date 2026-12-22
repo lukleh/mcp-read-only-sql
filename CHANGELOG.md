@@ -7,6 +7,17 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- PostgreSQL field notation no longer bypasses the function allow-list.
+  `(value).function` and `alias.function` call `function(value)`, which let a
+  query run functions the guard refuses in their normal spelling, such as
+  `pg_terminate_backend`, `pg_read_file`, `ts_stat` or a user-defined
+  `SECURITY DEFINER` function. The server-side name check now covers these
+  names. A query is also refused when the guard cannot tell a column from a
+  visible function of the same name; select the column without its table alias
+  or rename it. Reported by Dennis Marchuk.
+
 ## [0.9.1] - 2026-12-10
 
 ### Added
