@@ -336,17 +336,7 @@ class ClickHousePythonConnector(BaseConnector):
         server_key: tuple[str, int] | None,
         cancellation: _QueryCancellation | None = None,
     ) -> tuple[Client, dict[str, object]]:
-        """Create the client and decide the settings to send on this server.
-
-        The client carries no settings of its own. When this server's answer
-        is unknown, ``PROBE_QUERY`` is run through it and the settings are
-        decided from the profile it reports, then remembered per server. An
-        answer without ``readonly`` is only safe while that server's profile
-        stays read-only, so it is not reused: ``system.settings`` is read
-        again for every statement. A login whose profile locks ``readonly``
-        at 0 is refused. Returns the client and the settings to send with
-        each query (possibly empty).
-        """
+        """Always attach readonly=1, even if a different backend answers the probe."""
         client_options = {}
         if is_ssh_tunnel and server_key is not None and original_port in (8443, 9440):
             client_options["server_host_name"] = server_key[0]
@@ -355,8 +345,13 @@ class ClickHousePythonConnector(BaseConnector):
         )
         if cancellation is not None:
             cancellation.watch(client)
+        # clickhouse-connect otherwise silently drops a setting that matches
+        # a locked profile. Forward this constant unchanged on every HTTP
+        # request. Copy the set so other clients retain normal validation.
+        if isinstance(client, httpclient.HttpClient):
+            client.valid_transport_settings = client.valid_transport_settings | {"readonly"}
         settings = self._decided_settings.get(server_key)
-        if settings is not None and "readonly" in settings:
+        if settings is not None:
             return client, settings
 
         try:

@@ -45,7 +45,7 @@ POSTGRESQL_PYTHON_BLOCKED_STATEMENTS = (
     + POSTGRESQL_LOCK_STATEMENTS
 )
 
-CLICKHOUSE_PYTHON_BLOCKED_STATEMENTS = (
+CLICKHOUSE_BLOCKED_STATEMENTS = (
     CLICKHOUSE_DML_STATEMENTS
     + CLICKHOUSE_DDL_STATEMENTS
     + CLICKHOUSE_SYSTEM_STATEMENTS
@@ -183,8 +183,9 @@ async def test_postgresql_cli_includes_readonly_flags(postgres_config, monkeypat
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("seconds", "milliseconds"), [(120, 2000), (0.0001, 1)])
 async def test_postgresql_cli_caps_statement_timeout_at_hard_timeout(
-    postgres_config, monkeypatch
+    postgres_config, monkeypatch, seconds, milliseconds
 ):
     """A statement psql will be killed away from is ended by the server too."""
 
@@ -197,12 +198,12 @@ async def test_postgresql_cli_caps_statement_timeout_at_hard_timeout(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
 
     connector = PostgreSQLCLIConnector(postgres_config)
-    connector.query_timeout = 120
+    connector.query_timeout = seconds
     connector.hard_timeout = 2
     await connector.execute_query("SELECT 1")
 
     command_string = captured["cmd"][captured["cmd"].index("-c") + 1]
-    assert "SET LOCAL statement_timeout = 2000;" in command_string
+    assert f"SET LOCAL statement_timeout = {milliseconds};" in command_string
 
 
 @pytest.mark.anyio
@@ -430,74 +431,18 @@ async def test_clickhouse_cli_includes_readonly_flag(clickhouse_config, monkeypa
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("statement", CLICKHOUSE_DML_STATEMENTS)
-async def test_clickhouse_cli_blocks_mutations(
-    statement, clickhouse_config, monkeypatch
+@pytest.mark.parametrize("statement", CLICKHOUSE_BLOCKED_STATEMENTS)
+@pytest.mark.parametrize("connector_type", [ClickHouseCLIConnector, ClickHousePythonConnector])
+async def test_clickhouse_blocks_commands_before_connecting(
+    statement, connector_type, clickhouse_config, monkeypatch
 ):
-    """Mutating ClickHouse statements must fail under --readonly=1."""
+    connector = connector_type(clickhouse_config)
 
-    connector = ClickHouseCLIConnector(clickhouse_config)
+    def unexpected(*args, **kwargs):
+        pytest.fail("A rejected statement must not connect")
 
-    async def fake_create_subprocess_exec(*cmd, **kwargs):
-        return FakeCLIProcess(stderr_text=f"READONLY: {statement}", returncode=1)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    with pytest.raises(RuntimeError) as exc_info:
-        await connector.execute_query(statement)
-
-    assert "clickhouse-client" in str(exc_info.value).lower()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("statement", CLICKHOUSE_DDL_STATEMENTS)
-async def test_clickhouse_cli_blocks_ddl(statement, clickhouse_config, monkeypatch):
-    """DDL should be rejected in read-only mode for ClickHouse CLI."""
-
-    connector = ClickHouseCLIConnector(clickhouse_config)
-
-    async def fake_create_subprocess_exec(*cmd, **kwargs):
-        return FakeCLIProcess(stderr_text=f"READONLY: {statement}", returncode=1)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    with pytest.raises(RuntimeError):
-        await connector.execute_query(statement)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("statement", CLICKHOUSE_SYSTEM_STATEMENTS)
-async def test_clickhouse_cli_blocks_system_commands(
-    statement, clickhouse_config, monkeypatch
-):
-    """SYSTEM commands that mutate state must be refused."""
-
-    connector = ClickHouseCLIConnector(clickhouse_config)
-
-    async def fake_create_subprocess_exec(*cmd, **kwargs):
-        return FakeCLIProcess(stderr_text=f"READONLY: {statement}", returncode=1)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    with pytest.raises(RuntimeError):
-        await connector.execute_query(statement)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("statement", CLICKHOUSE_KILL_STATEMENTS)
-async def test_clickhouse_cli_blocks_kill_statements(
-    statement, clickhouse_config, monkeypatch
-):
-    """KILL statements also require write permissions and must fail."""
-
-    connector = ClickHouseCLIConnector(clickhouse_config)
-
-    async def fake_create_subprocess_exec(*cmd, **kwargs):
-        return FakeCLIProcess(stderr_text=f"READONLY: {statement}", returncode=1)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    with pytest.raises(RuntimeError):
+    monkeypatch.setattr(connector, "_get_ssh_tunnel", unexpected)
+    with pytest.raises(ReadOnlyQueryError, match="read-only"):
         await connector.execute_query(statement)
 
 
@@ -575,38 +520,6 @@ def test_clickhouse_python_sets_readonly_setting(monkeypatch, clickhouse_config)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("statement", CLICKHOUSE_PYTHON_BLOCKED_STATEMENTS)
-async def test_clickhouse_python_blocks_mutations(
-    statement, clickhouse_config, monkeypatch
-):
-    """Ensure the Python ClickHouse connector returns RuntimeError for writes."""
-
-    def fake_sync_query(
-        self,
-        host,
-        port,
-        database,
-        query,
-        original_port=None,
-        is_ssh_tunnel=False,
-        **kwargs,
-    ):
-        assert query == statement
-        raise ClickHouseError("Read-only violation")
-
-    monkeypatch.setattr(
-        ClickHousePythonConnector, "_execute_sync_query", fake_sync_query
-    )
-
-    connector = ClickHousePythonConnector(clickhouse_config)
-
-    with pytest.raises(RuntimeError) as exc_info:
-        await connector.execute_query(statement)
-
-    assert "clickhouse" in str(exc_info.value).lower()
-
-
-@pytest.mark.anyio
 async def test_postgresql_python_write_attempt_raises_runtime(
     monkeypatch, postgres_config
 ):
@@ -643,7 +556,7 @@ async def test_clickhouse_python_write_attempt_raises_runtime(
     connector = ClickHousePythonConnector(clickhouse_config)
 
     with pytest.raises(RuntimeError) as exc_info:
-        await connector.execute_query("INSERT INTO events VALUES (now(), 'test')")
+        await connector.execute_query("SELECT 1")
 
     assert "clickhouse" in str(exc_info.value).lower()
 
@@ -664,7 +577,7 @@ async def test_clickhouse_python_readonly(clickhouse_config):
     ]
 
     for query in write_queries:
-        with pytest.raises(RuntimeError) as exc_info:
+        with pytest.raises(ReadOnlyQueryError) as exc_info:
             await connector.execute_query(query)
         _assert_readonly_error(exc_info, "ClickHouse Python")
 
@@ -684,7 +597,7 @@ async def test_clickhouse_cli_readonly(clickhouse_config):
     result = await connector.execute_query("SELECT 1 as test")
     assert isinstance(result, str), "SELECT query should return TSV"
 
-    # Test write operations are blocked by --readonly=1
+    # Client policy rejects writes before connection.
     write_queries = [
         "INSERT INTO events VALUES (now(), 'test', 'test_type', '{}')",
         "CREATE TABLE test_table (id Int32) ENGINE = Memory",
@@ -692,7 +605,7 @@ async def test_clickhouse_cli_readonly(clickhouse_config):
     ]
 
     for query in write_queries:
-        with pytest.raises(RuntimeError) as exc_info:
+        with pytest.raises(ReadOnlyQueryError) as exc_info:
             await connector.execute_query(query)
         _assert_readonly_error(exc_info, "ClickHouse CLI")
 
@@ -725,9 +638,7 @@ class TestReadOnlyEnforcement:
             else:
                 insert_query = "INSERT INTO events VALUES (now(), 'test', 'type', '{}')"
 
-            # PostgreSQL is refused by the AST guard, ClickHouse by the server.
-            expected = ReadOnlyQueryError if "PostgreSQL" in name else RuntimeError
-            with pytest.raises(expected) as exc_info:
+            with pytest.raises(ReadOnlyQueryError) as exc_info:
                 await connector.execute_query(insert_query)
             _assert_readonly_error(exc_info, name)
 
@@ -776,6 +687,6 @@ async def test_clickhouse_malicious_queries_blocked(clickhouse_config):
 
     for name, connector in connectors:
         for query in attack_queries:
-            with pytest.raises(RuntimeError) as exc_info:
+            with pytest.raises(ReadOnlyQueryError) as exc_info:
                 await connector.execute_query(query)
             _assert_readonly_error(exc_info, name)

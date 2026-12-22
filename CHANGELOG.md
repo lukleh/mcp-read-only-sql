@@ -7,6 +7,16 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- ClickHouse now filters commands before connecting and sends `readonly=1`
+  with every user query, including on locked mode-1 profiles. Logins locked
+  to mode 2 must switch to mode 1. The minimum clickhouse-connect version
+  is 0.7.19 for managed result streaming.
+- PostgreSQL checks possible computed fields and refuses ambiguous custom
+  function names. Qualify trusted helpers when a catalog overload exists.
+  Positive sub-millisecond statement timeouts now use one millisecond.
+
 ## [0.9.1] - 2026-12-10
 
 ### Added

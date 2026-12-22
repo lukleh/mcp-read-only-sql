@@ -340,3 +340,31 @@ async def test_real_format_identifiers_and_trailing_comments_keep_tsv(
     await connector.execute_query_to_file(query, output)
 
     assert output.read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.parametrize("query", [
+    "BACKUP TABLE events TO Disk('backups', 'snapshot')",
+    "RESTORE TABLE events FROM Disk('backups', 'snapshot')",
+    "/* comment */ KILL QUERY WHERE 0",
+    "EXPLAIN AST INSERT INTO events SELECT 1",
+    "EXPLAIN PLAN indexes=1 DELETE FROM events WHERE 1",
+    "WITH t AS (SELECT 1) INSERT INTO events SELECT * FROM t",
+    "EXPLAIN SYNTAX WITH t AS (SELECT 1) INSERT INTO events SELECT * FROM t",
+    "CHECK TABLE events", "SET readonly = 0", "USE other", "UNRECOGNIZED SELECT 1",
+    "SELECT 1\x00",
+])
+def test_command_policy_rejects_non_reads(query):
+    with pytest.raises(ReadOnlyQueryError):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT 'RESTORE', 'BACKUP', 1 AS delete, 2 AS insert",
+    "WITH 1 AS x SELECT x", "WITH t AS (SELECT 1) SELECT * FROM t",
+    "EXPLAIN PIPELINE graph=1, compact=0 SELECT 1", "EXPLAIN ANALYZE SELECT 1",
+    "EXPLAIN QUERY TREE WITH x AS (SELECT 1) SELECT * FROM x",
+    "(SELECT 1) UNION ALL (SELECT 2)", "SHOW CREATE TABLE events",
+    "EXISTS TABLE events", "DESCRIBE TABLE events", "FROM events SELECT count()",
+])
+def test_native_read_commands_are_preserved(query):
+    assert sanitize_clickhouse_read_only_sql(query) == query

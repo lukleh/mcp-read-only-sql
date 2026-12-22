@@ -383,9 +383,9 @@ def test_shadow_query_lists_bare_functions_and_operators():
 
 
 @pytest.mark.security
-def test_shadow_query_pins_qualified_allowances_and_exempts_bare_ones():
-    # A bare entry trusts whatever the name resolves to.
-    assert postgresql_shadow_query("SELECT my_helper(1)", ["my_helper"]) is None
+def test_shadow_query_pins_qualified_allowances_and_checks_bare_ones():
+    sql = postgresql_shadow_query("SELECT my_helper(1)", ["my_helper"])
+    assert sql and "count(DISTINCT n.oid)" in sql
     # A schema.name entry keeps the bare call in the check, pinned to that schema.
     sql = postgresql_shadow_query("SELECT my_helper(1)", ["public.my_helper"])
     assert sql is not None
@@ -401,11 +401,17 @@ def test_shadow_query_pins_qualified_allowances_and_exempts_bare_ones():
 @pytest.mark.security
 def test_shadow_query_quotes_names():
     sql = postgresql_shadow_query("SELECT \"it's\"(1)", ["it's"])
-    assert sql is None
+    assert sql and "it''s" in sql
     sql = postgresql_shadow_query("SELECT length(1) AS x, \"o'k\"(1)", ["o'k", "zzz"])
-    assert sql is not None and "'length'" in sql and "o''k" not in sql
+    assert sql is not None and "'length'" in sql and "o''k" in sql
     sql = postgresql_shadow_query("SELECT \"o'k\"(1)", ["my schema.o'k"])
     assert sql is not None and "'o''k'" in sql and "'my schema'" in sql
+
+
+@pytest.mark.security
+def test_bare_allowance_does_not_authorize_explicit_catalog_calls():
+    with pytest.raises(ReadOnlyQueryError, match="allow-list"):
+        sanitize_postgresql_read_only_sql("SELECT pg_catalog.nextval('s')", ["nextval"])
 
 
 @pytest.mark.security

@@ -45,7 +45,8 @@ SHADOW_GUARD_PREFIX = "Read-only guard:"
 SHADOW_GUARD_SUFFIX = (
     "shadow a name this query uses through search_path; qualify explicit functions as "
     "pg_catalog.<name>(...) or operators as OPERATOR(pg_catalog.<operator>), "
-    "or list trusted functions in allowed_functions. For implicit comparisons "
+    "or list trusted functions in allowed_functions. For computed fields use an explicit call. "
+    "For implicit comparisons "
     "(BETWEEN, IN, CASE, JOIN USING/NATURAL), configure the login role search_path "
     "without the reported schema"
 )
@@ -202,14 +203,14 @@ def postgresql_statement_is_select(query: str) -> bool:
 def postgresql_shadow_query(
     query: str, allowed_functions: Iterable[str] = ()
 ) -> str | None:
-    """Return SQL listing non-pg_catalog definitions of the query's bare names.
+    """Return SQL listing visible routines and operators outside the query policy.
 
     Bare function and operator names resolve through ``search_path``, so a
     function or operator planted in a schema such as ``public`` can shadow the
     catalog one the allow-list vouched for. The returned statement yields one
     row per such definition visible to the session (``current_schemas``), and
     the connectors refuse the query when it yields anything. It returns None
-    when the query uses no bare names.
+    when the query uses no bare names or potential computed fields.
 
     The check matches on name only: any visible non-catalog overload of a
     bare name refuses the query, even one PostgreSQL would not pick for the
@@ -218,22 +219,55 @@ def postgresql_shadow_query(
     explains qualification for explicit calls and operators, or search_path
     changes for syntax that introduces implicit comparisons.
 
-    ``allowed_functions`` entries are treated by spelling. A bare entry means
-    "whatever this name resolves to" and is exempt. A ``schema.name`` entry
-    pins the bare call to that schema: a definition in any other visible
-    non-catalog schema still refuses the query.
+    Qualified exceptions constrain bare calls to the named schemas, including
+    when a catalog overload exists. Bare custom names must resolve in one
+    schema and cannot grant new catalog permissions.
     """
 
     _, policy = _analyze(query, allowed_functions)
-    if not policy.bare_functions and not policy.bare_operators:
-        return None
     parts = []
+    checks = []
+    if policy.fields:
+        # Field projection can be resolved as a one-argument function.
+        # Include defaults and variadics. Require explicit syntax for
+        # custom exceptions so a misspelled field cannot invoke them.
+        unsafe = policy.fields - PG_CATALOG_ALLOWED_FUNCTIONS
+        checks.append(
+            f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.fields)}) "
+            "AND p.pronargs OPERATOR(pg_catalog.>) 0 "
+            "AND (p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults "
+            "OPERATOR(pg_catalog.<=) 1 OR p.provariadic OPERATOR(pg_catalog.<>) 0) "
+            "AND (n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
+            f"OR p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(unsafe)})))"
+        )
+    if policy.custom_bare:
+        # Trust overloads within one schema, never an ambiguous search path.
+        parts.append(
+            "SELECT pg_catalog.quote_ident(p.proname) AS shadow "
+            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n "
+            "ON n.oid OPERATOR(pg_catalog.=) p.pronamespace "
+            f"WHERE p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.custom_bare)}) "
+            "AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true)) "
+            "GROUP BY p.proname HAVING pg_catalog.count(DISTINCT n.oid) OPERATOR(pg_catalog.>) 1"
+        )
+        checks.append(
+            "(n.nspname OPERATOR(pg_catalog.=) 'pg_catalog' AND "
+            f"p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.custom_bare - PG_CATALOG_ALLOWED_FUNCTIONS)}))"
+        )
     if policy.bare_functions:
         pinned = " ".join(
             "AND NOT (p.proname OPERATOR(pg_catalog.=) "
             f"{_literal(name)} AND n.nspname OPERATOR(pg_catalog.=) {_literal(schema)})"
             for name, schema in sorted(policy.pinned_schemas)
         )
+        restricted = {name for name, _ in policy.pinned_schemas}
+        checks.append(
+            f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.bare_functions)}) "
+            "AND (n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
+            f"OR p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(restricted)})) "
+            + pinned + ")"
+        )
+    if checks:
         parts.append(
             "SELECT pg_catalog.quote_ident(n.nspname) OPERATOR(pg_catalog.||) '.' "
             "OPERATOR(pg_catalog.||) pg_catalog.quote_ident(p.proname) OPERATOR(pg_catalog.||) '(' "
@@ -241,10 +275,8 @@ def postgresql_shadow_query(
             "OPERATOR(pg_catalog.||) ')' AS shadow "
             "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n "
             "ON n.oid OPERATOR(pg_catalog.=) p.pronamespace "
-            f"WHERE p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(policy.bare_functions)}) "
-            "AND n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
-            "AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true))"
-            + (" " + pinned if pinned else "")
+            "WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true)) "
+            "AND (" + " OR ".join(checks) + ")"
         )
     if policy.bare_operators:
         parts.append(
@@ -258,7 +290,7 @@ def postgresql_shadow_query(
             "AND n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
             "AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true))"
         )
-    return " UNION ALL ".join(parts)
+    return " UNION ALL ".join(parts) or None
 
 
 def postgresql_shadow_guard_block(shadow_query: str) -> str:
@@ -268,13 +300,16 @@ def postgresql_shadow_guard_block(shadow_query: str) -> str:
     transaction as the query and abort it with a readable error.
     """
 
+    tag = "$readonly_guard$"
+    while tag in shadow_query:
+        tag = tag[:-1] + "_$"
     return (
-        "DO $readonly_guard$ DECLARE shadows pg_catalog.text; BEGIN "
+        f"DO {tag} DECLARE shadows pg_catalog.text; BEGIN "
         "SELECT pg_catalog.string_agg(shadow, ', ') INTO shadows "
         f"FROM ({shadow_query}) s; "
         "IF shadows IS NOT NULL THEN RAISE EXCEPTION "
         f"'{SHADOW_GUARD_PREFIX} % {SHADOW_GUARD_SUFFIX}', shadows; "
-        "END IF; END $readonly_guard$"
+        f"END IF; END {tag}"
     )
 
 
@@ -323,6 +358,8 @@ def _parse_postgresql_statement(query: str) -> tuple[str, ast.Node]:
 
 
 def _literal(value: str) -> str:
+    if "\\" in value:
+        return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
     return "'" + value.replace("'", "''") + "'"
 
 
@@ -337,11 +374,7 @@ class _ReadOnlyPolicy(visitors.Visitor):
     def __init__(self, extra_functions: frozenset[str]):
         super().__init__()
         self.visit = self._visit_node
-        # A configured ``schema.name`` permits both the qualified call and the
-        # bare ``name(...)``, which is how such a function is normally invoked
-        # with its schema on search_path; the shadow check then pins the bare
-        # call to that schema. A bare entry permits the bare call and
-        # ``pg_catalog.name`` and trusts whatever it resolves to.
+        # A qualified exception takes precedence over a bare one.
         self._extra_qualified = frozenset(
             tuple(f.rsplit(".", 1)) for f in extra_functions if "." in f
         )
@@ -351,6 +384,8 @@ class _ReadOnlyPolicy(visitors.Visitor):
             self._pinned.setdefault(name, set()).add(schema)
         # Unqualified names the query relies on search_path to resolve, and
         # the (name, schema) pairs allowed_functions pins them to.
+        self.fields: set[str] = set()
+        self.custom_bare: set[str] = set()
         self.bare_functions: set[str] = set()
         self.bare_operators: set[str] = set()
         self.pinned_schemas: set[tuple[str, str]] = set()
@@ -367,6 +402,13 @@ class _ReadOnlyPolicy(visitors.Visitor):
         if node.intoClause:
             raise ReadOnlyQueryError("SELECT INTO is not allowed in read-only mode")
 
+    def visit_ColumnRef(self, ancestors, node):
+        if len(node.fields) > 1 and isinstance(node.fields[-1], ast.String):
+            self.fields.add(node.fields[-1].sval)
+
+    def visit_A_Indirection(self, ancestors, node):
+        self.fields.update(part.sval for part in node.indirection if isinstance(part, ast.String))
+
     def visit_FuncCall(self, ancestors, node):
         parts = [str(part.sval) for part in node.funcname]
         qualified = ".".join(parts)
@@ -379,7 +421,8 @@ class _ReadOnlyPolicy(visitors.Visitor):
             return
         if name is None:
             raise ReadOnlyQueryError(_function_message(qualified))
-        if name in self._extra_bare:
+        if len(parts) == 1 and name in self._extra_bare and name not in self._pinned:
+            self.custom_bare.add(name)
             return
         if name not in PG_CATALOG_ALLOWED_FUNCTIONS and not (
             len(parts) == 1 and name in self._pinned

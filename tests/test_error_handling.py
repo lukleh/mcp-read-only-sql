@@ -284,10 +284,13 @@ class TestSyntaxErrors:
         assert any(word in error_msg for word in ["syntax", "error", "selct"])
 
     async def test_syntax_error_clickhouse(self, clickhouse_python_conn):
-        """Test invalid SQL syntax in ClickHouse"""
+        """Unknown commands fail locally, malformed reads still reach the parser."""
+        with pytest.raises(ReadOnlyQueryError, match="Unknown"):
+            await clickhouse_python_conn.execute_query("SELCT * FROM testdb.events")
+
         with pytest.raises(RuntimeError) as exc_info:
             await clickhouse_python_conn.execute_query(
-                "SELCT * FROM testdb.events"  # Typo
+                "SELECT 1 +"
             )
 
         error_msg = str(exc_info.value).lower()

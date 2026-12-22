@@ -34,15 +34,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
     async def _decide_settings(
         self, read_probe: Callable[[], Awaitable[list[list[str]]]]
     ) -> dict[str, object]:
-        """Settings to send on this server, from its ``system.settings``.
-
-        ``read_probe`` runs ``PROBE_QUERY`` without client-side settings and
-        returns its rows. A setting the profile locks is left out, and a
-        login whose profile locks ``readonly`` at 0 is refused outright, so
-        a statement never runs with weaker settings than the login allows
-        and is never re-run. Any failure propagates and nothing is
-        remembered.
-        """
+        """Probe for timeout constraints and incompatible readonly profiles."""
         settings = decide_client_settings(await read_probe(), self.query_timeout)
         if len(settings) < 2:
             logger.warning(
@@ -178,8 +170,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                     "--query",
                     statement,
                 ]
-                # Server-side read-only mode and query timeout, minus whatever
-                # this login's profile locks (see _decide_settings).
+                # Server-side read-only mode and query timeout, omitting only a locked timeout
                 for name, value in settings.items():
                     cmd += [f"--{name}", str(value)]
                 if self.password:
@@ -220,10 +211,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
 
             try:
                 settings = self._decided_settings.get(server_key)
-                if settings is None or "readonly" not in settings:
-                    # Unknown, or known to run without readonly=1. The latter
-                    # is only safe while this server's profile stays
-                    # read-only, so it is read again before every statement.
+                if settings is None:
                     settings = await self._decide_settings(read_probe)
                     self._decided_settings[server_key] = settings
                 cmd = build_command(sanitized_query, settings)

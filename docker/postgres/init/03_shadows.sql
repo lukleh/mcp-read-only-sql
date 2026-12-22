@@ -13,3 +13,7 @@ CREATE SCHEMA shadow;
 CREATE FUNCTION public.review_helper() RETURNS text LANGUAGE sql AS $$ SELECT 'public' $$;
 CREATE FUNCTION shadow.review_helper() RETURNS text LANGUAGE sql AS $$ SELECT 'shadow' $$;
 ALTER ROLE testuser SET search_path = shadow, public;
+
+-- Harmless computed field, callable by explicit function or field notation.
+CREATE FUNCTION public.review_label(public.users) RETURNS text
+    LANGUAGE sql IMMUTABLE AS $$ SELECT 'reviewed'::text $$;

@@ -1,0 +1,172 @@
+"""Read-only guarantees through MCP and both live connector implementations."""
+
+from http.client import HTTPConnection
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+
+from mcp_read_only_sql.connectors.postgresql.cli import PostgreSQLCLIConnector
+from mcp_read_only_sql.connectors.postgresql.python import PostgreSQLPythonConnector
+from mcp_read_only_sql.utils.sql_guard import ReadOnlyQueryError
+from tests.conftest import make_connection
+from tests.test_clickhouse_readonly_profiles import READONLY1_PROFILE, _connector
+from tests.test_run_query_file_output import build_stub_server, make_runtime_paths
+from tests.test_security_readonly_integration import (
+    POSTGRES_BASE_CONFIG,
+    _build_clickhouse_connector,
+    _build_postgres_connector,
+)
+
+pytestmark = [
+    pytest.mark.docker,
+    pytest.mark.security,
+    pytest.mark.anyio,
+    pytest.mark.usefixtures("docker_check"),
+]
+
+
+@pytest.mark.parametrize("implementation", ["cli", "python"])
+@pytest.mark.parametrize("vendor", ["postgresql", "clickhouse"])
+async def test_mcp_guard_preserves_data_schema_and_files(
+    implementation, vendor, tmp_path
+):
+    if vendor == "postgresql":
+        connector = _build_postgres_connector(implementation)
+        rows = "SELECT * FROM users ORDER BY id"
+        schema = (
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'users' ORDER BY ordinal_position"
+        )
+        reads = [
+            ("WITH t AS (SELECT u.id FROM users u) SELECT count(*) AS n FROM t", "n"),
+            (
+                "SELECT (u).username AS login FROM users u ORDER BY u.id LIMIT 1",
+                "login",
+            ),
+            (
+                (
+                    "SELECT u.id, count(o.id) FROM users u LEFT JOIN orders o ON u.id=o.user_id "
+                    "GROUP BY u.id ORDER BY u.id"
+                ),
+                "id",
+            ),
+            ('SELECT t."$readonly_guard$" FROM (SELECT 1 AS "$readonly_guard$") t', "1"),
+            ("SHOW transaction_read_only", "\non"),
+            ("EXPLAIN SELECT * FROM users", "Scan"),
+        ]
+        denied = [
+            ("UPDATE users SET username = 'review_marker' WHERE id = 1", "UPDATE"),
+            ("ALTER TABLE users ADD COLUMN review_marker integer", "AlterTable"),
+            ("SELECT u.review_label FROM users u", "public.review_label"),
+            ("SELECT (u).review_label FROM users u", "public.review_label"),
+        ]
+    else:
+        connector = _build_clickhouse_connector(implementation)
+        rows = "SELECT * FROM events ORDER BY event_id"
+        schema = "DESCRIBE TABLE events"
+        reads = [
+            ("WITH t AS (SELECT user_id FROM events) SELECT count() AS n FROM t", "n"),
+            ("SELECT 'DROP TABLE' AS `delete` FROM events LIMIT 1", "DROP TABLE"),
+            ("SHOW CREATE TABLE events", "MergeTree"),
+            ("EXPLAIN PLAN SELECT * FROM events", "ReadFrom"),
+            ("SELECT getSetting('readonly') AS mode", "1"),
+        ]
+        denied = [
+            ("INSERT INTO events (user_id) VALUES (7)", "read-only"),
+            ("ALTER TABLE events ADD COLUMN review_marker UInt8", "read-only"),
+            ("KILL QUERY WHERE 0", "read-only"),
+            ("BACKUP TABLE events TO Disk('backups', 'snapshot')", "read-only"),
+            ("RESTORE TABLE events FROM Disk('backups', 'snapshot')", "read-only"),
+        ]
+
+    paths = make_runtime_paths(tmp_path)
+    server = build_stub_server(connector, paths)
+
+    async def call(query):
+        return await server.mcp._tool_manager.call_tool(
+            "run_query_read_only",
+            {"connection_name": connector.name, "query": query},
+            Context(mcp_server=server.mcp, subscriptions=server.mcp._subscriptions),
+            convert_result=False,
+        )
+
+    before = await connector.execute_query(rows), await connector.execute_query(schema)
+    assert all(len(data.splitlines()) > 1 for data in before)
+    for query, expected in reads:
+        assert expected in await connector.execute_query(query)
+        result = Path(await call(query))
+        assert expected in result.read_text(encoding="utf-8")
+    files = set(paths.results_dir.rglob("*.tsv"))
+    assert len(files) == len(reads)
+    for query, reason in denied:
+        with pytest.raises(ReadOnlyQueryError, match=reason):
+            await connector.execute_query(query)
+        with pytest.raises(ToolError, match=reason):
+            await call(query)
+        assert set(paths.results_dir.rglob("*.tsv")) == files
+    assert await connector.execute_query(rows) == before[0]
+    assert await connector.execute_query(schema) == before[1]
+
+
+@pytest.mark.parametrize(
+    "connector_type", [PostgreSQLCLIConnector, PostgreSQLPythonConnector]
+)
+async def test_postgres_function_identity(connector_type):
+    def configured(*names):
+        return connector_type(
+            make_connection({**POSTGRES_BASE_CONFIG, "allowed_functions": list(names)})
+        )
+
+    # The fixture function really is callable, and a qualified grant enables it.
+    explicit = "SELECT public.review_label(u) FROM users u LIMIT 1"
+    assert "reviewed" in await configured("public.review_label").execute_query(explicit)
+    bare = "SELECT review_label(u) FROM users u LIMIT 1"
+    assert "reviewed" in await configured("review_label").execute_query(bare)
+    with pytest.raises(ReadOnlyQueryError, match="review_helper"):
+        await configured("review_helper").execute_query("SELECT review_helper()")
+    for grant in ("public.md5", "missing.md5", "md5"):
+        with pytest.raises(ReadOnlyQueryError, match="md5"):
+            await configured(grant).execute_query("SELECT md5('x')")
+    assert "shadowed" in await configured("public.md5").execute_query(
+        "SELECT public.md5('x')"
+    )
+
+
+@pytest.mark.parametrize("implementation", ["cli", "python"])
+async def test_clickhouse_locked_probe_writable_backend(
+    implementation, monkeypatch, tmp_path
+):
+    """Simulate only the probe response. The actual query runs on a writable fixture."""
+    from mcp_read_only_sql.connectors.clickhouse.settings import decide_client_settings
+
+    monkeypatch.setattr(
+        f"mcp_read_only_sql.connectors.clickhouse.{implementation}.decide_client_settings",
+        lambda rows, timeout: decide_client_settings(READONLY1_PROFILE, timeout),
+    )
+    connector = _build_clickhouse_connector(implementation)
+    query = "SELECT getSetting('readonly') AS mode"
+    assert (await connector.execute_query(query)).splitlines() == ["mode", "1"]
+    output = tmp_path / "mode.tsv"
+    await connector.execute_query_to_file(query, output)
+    assert output.read_text().splitlines() == ["mode", "1"]
+
+
+async def test_http_locked_profile_transmits_readonly(monkeypatch, tmp_path):
+    """Observe actual request targets after driver setting validation."""
+    targets = []
+    original = HTTPConnection.putrequest
+
+    def record(self, method, url, *args, **kwargs):
+        targets.append(parse_qs(urlsplit(url).query).get("readonly"))
+        return original(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPConnection, "putrequest", record)
+    connector = _connector("python", "readonly_user", "readonlypass")
+    await connector.execute_query("SELECT 1")
+    assert targets[-1] == ["1"]
+    targets.clear()
+    await connector.execute_query_to_file("SELECT 1", tmp_path / "result.tsv")
+    assert targets[-1] == ["1"]

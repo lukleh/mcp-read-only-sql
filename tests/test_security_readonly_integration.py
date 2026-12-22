@@ -40,25 +40,7 @@ CLICKHOUSE_BASE_CONFIG = {
 }
 
 
-def _is_readonly_error(message: str) -> bool:
-    lowered = message.lower()
-    keywords = [
-        "read only",
-        "read-only",
-        "readonly",
-        "cannot execute",
-        "permission denied",
-        "readonly mode",
-    ]
-    return any(keyword in lowered for keyword in keywords)
-
-
-async def _verify_connection(connector, vendor: str):
-    """Ensure the target database is reachable; otherwise skip."""
-    try:
-        await connector.execute_query("SELECT 1")
-    except Exception as exc:  # pragma: no cover - only exercised when docker is absent
-        pytest.skip(f"{vendor} not reachable: {exc}")
+pytestmark = pytest.mark.usefixtures("docker_check")
 
 
 def _build_postgres_connector(implementation: str):
@@ -88,14 +70,9 @@ def _build_clickhouse_connector(implementation: str):
 @pytest.mark.parametrize("statement", POSTGRESQL_INTEGRATION_BLOCKED_STATEMENTS)
 async def test_postgres_real_blocks_mutations(implementation, statement):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
-    with pytest.raises(ReadOnlyQueryError) as exc_info:
+    with pytest.raises(ReadOnlyQueryError, match="read-only"):
         await connector.execute_query(statement)
-
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected read-only error for {statement}"
 
 
 @pytest.mark.anyio
@@ -108,7 +85,6 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
 ):
     """The read-only transaction still holds when the AST guard is bypassed."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     module = "mcp_read_only_sql.connectors.postgresql." + implementation
     monkeypatch.setattr(
@@ -120,12 +96,8 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
         lambda query, allowed_functions=(): None,
     )
 
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(RuntimeError, match="read-only transaction"):
         await connector.execute_query(statement)
-
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected server-side read-only error for {statement}"
 
 
 @pytest.mark.anyio
@@ -135,7 +107,6 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
 @pytest.mark.parametrize("query", POSTGRESQL_ALLOWED_LITERAL_QUERIES)
 async def test_postgres_real_allows_selects_with_keywords(implementation, query):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     result = await connector.execute_query(query)
     assert "INSERT" in result, "Keyword inside literal should be preserved"
@@ -157,7 +128,6 @@ async def test_postgres_real_refuses_names_shadowed_on_search_path(
 ):
     """docker/postgres/init/03_shadows.sql plants public.md5 and public.@@@."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     with pytest.raises(ReadOnlyQueryError) as exc_info:
         await connector.execute_query(query)
@@ -178,7 +148,6 @@ async def test_postgres_real_overload_of_catalog_name_is_refused_conservatively(
     """public.upper(integer) is visible; upper('x') would resolve to pg_catalog, but
     the name-based check refuses it and says how to proceed."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     with pytest.raises(ReadOnlyQueryError) as exc_info:
         await connector.execute_query("SELECT upper('x')")
@@ -206,7 +175,6 @@ async def test_postgres_real_qualified_allowance_pins_bare_call_to_its_schema(
         return PostgreSQLPythonConnector(config)
 
     connector = build(["public.review_helper"])
-    await _verify_connection(connector, "PostgreSQL")
 
     # Bare call would resolve to shadow.review_helper(), not the allowed schema.
     with pytest.raises(ReadOnlyQueryError) as exc_info:
@@ -245,7 +213,6 @@ async def test_postgres_qualified_allowance_rejects_quoted_dotted_identifier(
 @pytest.mark.parametrize("implementation", ["python", "cli"])
 async def test_postgres_real_blocks_transaction_escape(implementation):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     payload = "SET transaction_read_only TO false ; DROP TABLE newtable"
     with pytest.raises(ReadOnlyQueryError):
@@ -257,16 +224,20 @@ async def test_postgres_real_blocks_transaction_escape(implementation):
 @pytest.mark.docker
 @pytest.mark.parametrize("implementation", ["python", "cli"])
 @pytest.mark.parametrize("statement", CLICKHOUSE_INTEGRATION_BLOCKED_STATEMENTS)
-async def test_clickhouse_real_blocks_mutations(implementation, statement):
+async def test_clickhouse_real_server_rejects_mutations_without_client_guard(
+    implementation, statement, monkeypatch
+):
+    # Exercise the independent server layer against the disposable fixture.
+    monkeypatch.setattr(
+        f"mcp_read_only_sql.connectors.clickhouse.{implementation}.sanitize_clickhouse_read_only_sql",
+        lambda query: query,
+    )
     connector = _build_clickhouse_connector(implementation)
-    await _verify_connection(connector, "ClickHouse")
 
     with pytest.raises(RuntimeError) as exc_info:
         await connector.execute_query(statement)
 
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected read-only error for {statement}"
+    assert "readonly mode" in str(exc_info.value).lower()
 
 
 @pytest.mark.anyio
@@ -276,7 +247,6 @@ async def test_clickhouse_real_blocks_mutations(implementation, statement):
 @pytest.mark.parametrize("query", CLICKHOUSE_ALLOWED_LITERAL_QUERIES)
 async def test_clickhouse_real_allows_selects_with_keywords(implementation, query):
     connector = _build_clickhouse_connector(implementation)
-    await _verify_connection(connector, "ClickHouse")
 
     result = await connector.execute_query(query)
     assert "INSERT" in result, "Keyword inside literal should be preserved"

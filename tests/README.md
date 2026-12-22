@@ -19,6 +19,8 @@ This test suite is organized by functionality to clearly test the core security 
 
 ### Layer 1: Client-side statement policy
 - **test_sql_guard_postgresql.py** - The PostgreSQL parse-tree allow-list: accepted shapes, refused statements and functions, `allowed_functions`
+- **test_clickhouse_sql.py** - Native read commands, quoting, statement boundaries and output control
+- **test_guard_paths.py** - Real CLI and Python reads, MCP file cleanup, before/after data and schema checks, computed fields and ClickHouse request settings
 
 ### Layer 2: Database-level read-only
 - **test_security_readonly.py** - Read-only sessions for both implementations, with mocked clients
@@ -43,7 +45,7 @@ This test suite is organized by functionality to clearly test the core security 
 ./run_tests.sh          # or: just test
 
 # Run specific test categories
-pytest tests/test_security_*.py  # All security tests
+pytest tests/test_security_*.py tests/test_guard_paths.py tests/test_sql_guard_postgresql.py tests/test_clickhouse*.py
 pytest tests/test_mcp_*.py       # All MCP protocol tests
 
 # Keep the Docker fixtures running between pytest invocations

@@ -1,8 +1,7 @@
 """ClickHouse lexical boundaries for client-controlled output.
 
-The database enforces read-only SQL. This lexer only distinguishes tokens
-from quoted data and comments, so client output clauses cannot change the
-managed TSV contract. It does not attempt to classify SQL statement shapes.
+Check statement families before connection, independently of server readonly.
+Tokenize native literals and comments without rewriting the submitted SQL.
 """
 
 import re
@@ -110,10 +109,68 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
     return tokens, parser_compatible
 
 
+# ClickHouse permits keywords as identifiers. Only classify the command
+# position, including the target of EXPLAIN and the outer query after WITH.
+_READ_COMMANDS = {"SELECT", "FROM", "SHOW", "DESCRIBE", "DESC", "EXISTS", "VALUES"}
+_EXPLAIN_MODES = {
+    "AST", "SYNTAX", "QUERY", "TREE", "PLAN", "PIPELINE", "ESTIMATE",
+    "OPTIMIZATIONS", "ANALYZE",
+}
+
+
+def _require_read_statement(tokens: list[_Token]) -> None:
+    words = [token.value for token in tokens]
+    i = 0
+    while i < len(words):
+        command = words[i]
+        if command in _READ_COMMANDS:
+            return
+        if command == "(":
+            i += 1
+            continue
+        if command == "EXPLAIN":
+            i += 1
+            if words[i:i + 2] in (["TABLE", "OVERRIDE"], ["CURRENT", "TRANSACTION"]):
+                return
+            while i < len(words):
+                # EXPLAIN options are name=value pairs before the query.
+                if i + 2 < len(words) and words[i + 1] == "=":
+                    i += 3
+                    if i < len(words) and words[i] == ",":
+                        i += 1
+                elif words[i] in _EXPLAIN_MODES:
+                    i += 1
+                else:
+                    break
+            continue
+        if command == "WITH":
+            depth = 0
+            has_query = False
+            for j in range(i + 1, len(words)):
+                word = words[j]
+                if word in ("(", "[", "{"):
+                    depth += 1
+                elif word in (")", "]", "}"):
+                    depth -= 1
+                elif depth == 0:
+                    if word == "INSERT" and words[j + 1:j + 2] == ["INTO"]:
+                        has_query = False
+                        break
+                    if word in ("SELECT", "FROM"):
+                        has_query = True
+            if has_query:
+                return
+            break
+        break
+    raise ReadOnlyQueryError("Unknown or prohibited ClickHouse command. Only read-only queries are allowed")
+
+
 def sanitize_clickhouse_read_only_sql(query: str) -> str:
     """Keep one statement and reserve output format for the connector."""
     if not query or not query.strip():
         raise ReadOnlyQueryError("Query must not be empty")
+    if "\x00" in query:
+        raise ReadOnlyQueryError("SQL must not contain NUL bytes")
     stripped = query.strip()
     tokens, parser_compatible = _tokens(stripped)
     if not tokens:
@@ -129,10 +186,7 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             raise ReadOnlyQueryError(
                 "ClickHouse INTO OUTFILE is not allowed; results use managed files"
             )
-    # INSERT's FORMAT describes input data, not client output. The database's
-    # readonly setting refuses the statement as before.
-    if tokens and tokens[0].value == "INSERT":
-        return stripped
+    _require_read_statement(tokens)
     if any(token.kind == "word" and token.value == "FORMAT" for token in tokens):
         # FORMAT is not a reserved identifier: only a dialect parse can tell
         # an output clause from a column, alias, or function with that name.

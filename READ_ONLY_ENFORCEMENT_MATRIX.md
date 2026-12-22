@@ -1,24 +1,10 @@
 # Read-Only Enforcement Matrix
 
-This document maps every SQL statement in PostgreSQL and ClickHouse that can
-modify data, schema, roles, configuration, or transaction state to the
-mechanisms that block it in the MCP Read-Only SQL server. For each database and
-connector implementation we list the relevant safeguards and available unit
-tests.
-
-Legend:
-
-- **CLI enforcement** – Guards applied by `PostgreSQLCLIConnector` or
-  `ClickHouseCLIConnector` before invoking the database CLI.
-- **Python enforcement** – Guards applied by `PostgreSQLPythonConnector` or
-  `ClickHousePythonConnector` via driver settings.
-- **Tests** – Current automated coverage. `Needs coverage` highlights gaps.
-- Unless otherwise stated, PostgreSQL failures surface with SQLSTATE `25006`
-  (`cannot execute <statement> in a read-only transaction`) and ClickHouse with
-  `READONLY`/`UNSUPPORTED` style errors emitted by the server when
-  `readonly=1` is active.
-
----
+Both implementations reject prohibited statement families before connection
+with `ReadOnlyQueryError`. Database errors apply when a statement reaches the
+server. A client refusal alone provides no evidence of a server refusal.
+The tables describe covered cases. Server versions, privileges and installed
+extensions affect the remaining behavior.
 
 ## PostgreSQL
 
@@ -26,7 +12,7 @@ Legend:
 
 - Both: `sanitize_postgresql_read_only_sql` parses the query with PostgreSQL's
   own grammar (`pglast`) before anything is sent. Every statement node in the
-  tree must be `SELECT`, `EXPLAIN` or `SHOW`; every function call must be on
+  tree must be `SELECT`, `EXPLAIN` or `SHOW`; every explicit function call must be on
   the allow-list of `pg_catalog` functions PostgreSQL declares `IMMUTABLE` or
   `STABLE` (plus a short reviewed list of read-only volatile ones, minus
   `txid_current`, `pg_current_xact_id` and `ts_rewrite`), extended per
@@ -119,87 +105,50 @@ read.
 
 ---
 
+### Function resolution and fields
+
+Both implementations check the visible schemas of custom bare calls, including
+catalog overloads. An unqualified configuration entry requires a single visible
+schema. A qualified entry restricts calls to the named schemas. Configuration
+trusts all overloads within that scope. Field notation is checked separately
+for visible one-argument functions, including default and variadic arguments.
+Use explicit calls for trusted custom routines. A name collision can cause a
+conservative refusal even if a real column exists.
+
 ## ClickHouse
 
-**Connector recap**
+Both connectors apply the same command and output policy. The CLI passes
+`--readonly 1` and Python sends `readonly=1` on both query and streaming HTTP
+requests. The settings probe determines whether the timeout can also be sent.
+A locked mode other than 1 fails closed. A refusal never causes a retry with
+fewer settings.
 
-- CLI: executes `clickhouse-client` with `--readonly=1`, `--max_execution_time`,
-  and `--connect_timeout`. SSH tunnelling adjusts ports but leaves the server in
-  read-only mode.
-- Python: sends `settings={'readonly': 1, 'max_execution_time':
-  query_timeout}` with every `client.query` / `client.raw_stream` call.
-  Requests are executed via HTTP/HTTPS (or tunneled) and ClickHouse enforces
-  read-only semantics.
-- Both: a login whose profile already sets `readonly` (1 or 2) refuses these
-  client-side settings (`Cannot modify '<setting>' setting in readonly
-  mode`), and a profile constraint can lock either one
-  (`SETTING_CONSTRAINT_VIOLATION`). Before the first statement on a server,
-  each connector runs `SELECT name, value, readonly FROM system.settings`
-  for the two names, with no client-side settings, and sends only the
-  settings whose `readonly` column is 0. `system.settings` is readable by
-  every login. A profile that locks `readonly` at 0 leaves no way to make
-  the login read-only, and the connector refuses to run statements for it.
-  The decision is remembered per server; one without `readonly` is read
-  again before every statement, since only a read-only profile makes it
-  safe. A statement is never re-run with weaker settings: its own
-  `SETTINGS` clause produces the same refusal text, and re-running it
-  without `readonly=1` would run it unguarded; such a refusal of a sent
-  setting only forgets the remembered decision. Covered by
-  `tests/test_clickhouse_readonly_profiles.py` against fixture users
-  `readonly_user` (readonly=1, with the `URL`, `CREATE TEMPORARY TABLE` and
-  `INSERT` grants so the profile alone is what refuses `url()` and writes),
-  `readonly2_user`, `locked_user` (readonly locked at 0), plus a write with
-  a `SETTINGS` clause on the full-privilege login.
+| Command family | Client behavior | Evidence |
+| --- | --- | --- |
+| SELECT, WITH … SELECT, FROM, VALUES, SHOW, DESCRIBE, DESC, EXISTS, read EXPLAIN | Accept supported syntax and reserve result formatting | `test_clickhouse_sql.py`, live examples in `test_guard_paths.py` |
+| INSERT, ALTER mutations, OPTIMIZE, CREATE, DROP, TRUNCATE, access management | Reject before connecting | `test_clickhouse_blocks_commands_before_connecting` and live server subset below |
+| SYSTEM, KILL, SET, USE, BACKUP, RESTORE, CHECK TABLE and unknown commands | Reject before connecting | Command policy tests in `test_security_readonly.py` and `test_clickhouse_sql.py` |
+| Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py` |
 
-### Data Manipulation & Mutations
+The [server permissions reference](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries)
+documents exceptions including backups and cancellation of one's own queries.
+[CHECK TABLE](https://clickhouse.com/docs/sql-reference/statements/check-table)
+can restore missing checksums. Restrict the login independently.
 
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `INSERT`, `INSERT INTO ... VALUES`, `INSERT INTO ... SELECT`, `INSERT INTO ... FORMAT`, `INSERT WITH PARTITION`, `OPTIMIZE TABLE ... FINAL` (mutating), `ALTER TABLE ... UPDATE`, `ALTER TABLE ... DELETE`, `ALTER TABLE ... MATERIALIZE COLUMN`, `ALTER TABLE ... MATERIALIZE STATISTICS`, `ALTER TABLE ... MATERIALIZE INDEX`, `ALTER TABLE ... CLEAR COLUMN`, `ALTER TABLE ... CLEAR INDEX`, `ALTER TABLE ... CLEAR PROJECTION`, `ALTER TABLE ... FREEZE` (writes snapshot), `ALTER TABLE ... UNFREEZE`, `ALTER TABLE ... MOVE PART`, `ALTER TABLE ... MOVE PARTITION`, `ALTER TABLE ... ATTACH PART`, `ALTER TABLE ... DETACH PART`, `ALTER TABLE ... FETCH PART`, `ALTER TABLE ... REPLACE PARTITION`, `ALTER TABLE ... DROP PART`, `ALTER TABLE ... DROP PARTITION`, `ALTER TABLE ... ATTACH PARTITION`, `ALTER TABLE ... DETACH PARTITION`, `ALTER TABLE ... CLEAR COLUMN`, `ALTER TABLE ... MODIFY TTL`, `ALTER TABLE ... RENAME`, `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... DROP COLUMN`, `ALTER TABLE ... MODIFY COLUMN`, `ALTER TABLE ... COMMENT COLUMN`, `ALTER TABLE ... ORDER BY`, `ALTER TABLE ... SAMPLE BY`, `ALTER TABLE ... ADD|DROP CLUSTER BY`, `ALTER TABLE ... SETTINGS`, `ALTER TABLE ... RESET SETTINGS`, `ALTER TABLE ... REMOVE TTL`, `ALTER TABLE ... MATERIALIZE TTL`, `ALTER TABLE ... DELETE WHERE`, `ALTER TABLE ... UPDATE ... WHERE`, `ALTER TABLE ... MATERIALIZE ORDER BY`, `ALTER TABLE ... MATERIALIZE COLUMN`, `ALTER TABLE ... CONVERT`, `ALTER TABLE ... FREEZE PARTITION`, `ALTER TABLE ... UNFREEZE PARTITION` | `--readonly=1` makes `clickhouse-client` reject every mutation with error `READONLY` 164; mutations never run | `settings={'readonly': 1}` blocks mutations identically | Covered by `test_clickhouse_cli_blocks_mutations` and `test_clickhouse_python_blocks_mutations` |
+## Live evidence
 
-### Data Definition & Dictionary Statements
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `CREATE DATABASE`, `ATTACH DATABASE`, `DETACH DATABASE`, `DROP DATABASE`, `ALTER DATABASE`, `RENAME DATABASE`, `CREATE TABLE`, `CREATE TABLE ... AS`, `CREATE TABLE ... ENGINE`, `CREATE TABLE ... TTL`, `CREATE TABLE ... SELECT`, `CREATE TABLE ... LIKE`, `CREATE TABLE ... ON CLUSTER`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `DETACH TABLE`, `ATTACH TABLE`, `EXCHANGE TABLES`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE LIVE VIEW`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP LIVE VIEW`, `CREATE DICTIONARY`, `ALTER DICTIONARY`, `DROP DICTIONARY`, `RENAME DICTIONARY`, `CREATE FUNCTION`, `DROP FUNCTION`, `CREATE ROW POLICY`, `ALTER ROW POLICY`, `DROP ROW POLICY`, `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `SET DEFAULT ROLE`, `CREATE USER`, `ALTER USER`, `DROP USER`, `CREATE QUOTA`, `ALTER QUOTA`, `DROP QUOTA`, `CREATE SETTINGS PROFILE`, `ALTER SETTINGS PROFILE`, `DROP SETTINGS PROFILE`, `CREATE RESOURCE GROUP`, `ALTER RESOURCE GROUP`, `DROP RESOURCE GROUP`, `CREATE NAMED COLLECTION`, `ALTER NAMED COLLECTION`, `DROP NAMED COLLECTION`, `CREATE LOG`, `DROP LOG` | `--readonly=1` disallows DDL; ClickHouse returns `Cannot execute <command> in readonly mode` | Same via driver settings | Covered by `test_clickhouse_cli_blocks_ddl` and `test_clickhouse_python_blocks_mutations` |
-
-### System & Administrative Commands
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `SYSTEM RELOAD CONFIG`, `SYSTEM DROP QUERY CACHE`, `SYSTEM DROP DNS CACHE`, `SYSTEM RELOAD DICTIONARIES`, `SYSTEM RELOAD MODELS`, `SYSTEM RELOAD SIZES`, `SYSTEM START/STOP MERGES`, `SYSTEM START/STOP TTL MERGES`, `SYSTEM DROP REPLICA`, `SYSTEM SYNC REPLICA`, `SYSTEM FLUSH LOGS`, `SYSTEM FLUSH DISTRIBUTED`, `SYSTEM START DISTRIBUTED SENDS`, `SYSTEM STOP DISTRIBUTED SENDS`, `SYSTEM START FETCHES`, `SYSTEM STOP FETCHES`, `SYSTEM START REPLICATION QUEUES`, `SYSTEM STOP REPLICATION QUEUES`, `SYSTEM UNFREEZE`, `SYSTEM DELETE OLD TEMPORARY DIRECTORIES`, `SYSTEM SHUTDOWN`, `SYSTEM KILL`, `SYSTEM SUSPEND`, `SYSTEM RESUME`, `SYSTEM DROP FILESYSTEM CACHE`, `SYSTEM DROP MARK CACHE`, `SYSTEM DROP UNCOMPRESSED CACHE`, `SYSTEM DROP COMPILED EXPRESSION CACHE`, `SYSTEM DROP MMSCACHE`, `SYSTEM DROP QUERY CACHE`, `SYSTEM DROP MUTATION` | `--readonly=1` rejects `SYSTEM` commands impacting state | Same | Covered by `test_clickhouse_cli_blocks_system_commands` and `test_clickhouse_python_blocks_mutations` |
-| `KILL QUERY`, `KILL MUTATION` | Rejected because readonly | Same | Covered by `test_clickhouse_cli_blocks_kill_statements` and `test_clickhouse_python_blocks_mutations` |
-| `SET` (session), `RESET`, `USE`, `SET SETTINGS PROFILE`, `SET ROLE`, `SET QUOTA`, `SET DEFAULT ROLE`, `SET SESSION`, `SET PROFILE` | Session-affecting statements allowed unless ClickHouse forbids in readonly; no data mutation | Allowed | **Optional** |
-
-### Miscellaneous
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `ALTER LIVE VIEW`, `REFRESH VIEW`, `WATCH` (streaming), `CHECK TABLE`, `CHECK PARTITION`, `EXISTS`, `SHOW TABLES`, `DESCRIBE`, `EXPLAIN`, `EXCHANGE`, `CALL` (table functions) | Mutating variants blocked; read-only mode allows introspection commands | Same | `WATCH`, `CHECK`, etc. **Needs coverage** |
-
-### Additional Notes
-
-- ClickHouse’s `readonly=1` prohibits any statement that changes data, metadata,
-  or configuration except for session-level `SET`. Even commands not explicitly
-  listed above (e.g., new DDL syntax) are covered by the server setting.
-- Mutations queued via `ALTER TABLE ... UPDATE/DELETE` never start because the
-  server rejects the initial statement; no background processing occurs.
-- Advanced PostgreSQL attack patterns such as multi-statement payloads (`COMMIT; INSERT ...`),
-  `COPY ... PROGRAM`, `MERGE`, procedural `DO`/`CALL`, transaction
-  manipulation (`PREPARE TRANSACTION`, `ROLLBACK PREPARED`), and
-  side-effecting function calls inside a plain `SELECT` are enumerated in
-  the tables above and asserted by `tests/test_sql_guard_postgresql.py`,
-  `test_postgresql_cli_blocks_write_statements`,
-  `test_postgresql_cli_blocks_transaction_control`, and
-  `test_postgresql_cli_blocks_procedural_statements` (with matching Python
-  connector tests and live Docker coverage). Similar high-impact ClickHouse
-  commands—including `ALTER ... UPDATE/DELETE`, partition management, and
-  `SYSTEM`/`KILL` operations—are checked by the ClickHouse suites.
-
----
-
-## Test Coverage Summary
-
-- PostgreSQL coverage is provided by `tests/test_sql_guard_postgresql.py` (the AST policy: allowed shapes, every enumerated write statement, read-only-transaction escapes, `allowed_functions`) and the shared parameterized connector suites (`test_postgresql_cli_blocks_*` and `test_postgresql_python_blocks_write_statements`). `test_postgres_real_server_rejects_mutations_without_client_guard` bypasses the guard against Docker PostgreSQL to prove the read-only transaction still holds on its own.
-- ClickHouse coverage mirrors this approach through `test_clickhouse_cli_blocks_*` and `test_clickhouse_python_blocks_mutations`, asserting the `readonly=1` guard across DML, DDL, and `SYSTEM`/`KILL` commands.
-- Integration tests with live databases remain valuable for end-to-end validation, but unit tests now ensure each statement category is wired to fail fast in read-only mode.
+- `tests/test_security_readonly_integration.py` isolates the database layer by
+  disabling only client statement checks in tests. It checks PostgreSQL
+  transaction refusals and ClickHouse read-only errors for the fixture lists
+  in `tests/sql_statement_lists.py`. The latter include INSERT, ALTER UPDATE,
+  ALTER DELETE, TRUNCATE, CREATE and DROP. Other command families have client
+  coverage without a claim that the server independently refuses every case.
+- `tests/test_guard_paths.py` exercises both implementations against both
+  databases, directly and through the MCP file tool. It compares rows and
+  schema before and after refused queries and checks that no failed result
+  files remain. It also checks PostgreSQL computed fields and name collisions,
+  observes actual HTTP settings and simulates a different ClickHouse profile
+  at probe time while executing reads on a real writable fixture.
+- `tests/test_clickhouse_readonly_profiles.py` covers real locked profiles,
+  statement settings, and simulated refusal and cache behavior. Simulated
+  errors test handling only.

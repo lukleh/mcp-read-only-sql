@@ -13,22 +13,20 @@ A secure MCP (Model Context Protocol) server that provides **read-only** SQL acc
 
 ## Security
 
-Read-only access is enforced in three independent layers:
+Use a dedicated login with only the read permissions needed for the selected data.
+The connectors check the statement before connecting, request database read-only
+mode, and enforce timeouts. A timeout limits waiting and cannot undo side effects.
+Keep grants consistent on every backend behind a shared endpoint.
 
-1. **Client-side statement policy** - PostgreSQL queries are parsed with PostgreSQL's own grammar and checked against an allow-list before anything is sent; every connector forwards a single statement only
-2. **Database-level read-only** - PostgreSQL sessions run in a read-only transaction, ClickHouse sessions run with `readonly=1`
-3. **Timeout protection** - Connection and query timeouts are configurable per connection, with a hard timeout around the whole call
-
-All write operations (INSERT, UPDATE, DELETE, etc.) are blocked at the database level. Successful query results are written to `state_dir/results` with `0600` permissions instead of being returned inline.
+Successful query results are written to `state_dir/results` with `0600` permissions instead of being returned inline.
 
 ### How Read-Only Is Enforced
 
-- **PostgreSQL (both implementations)** – Every query is parsed with PostgreSQL's own grammar (`pglast`) before it leaves the server. Only `SELECT`, `EXPLAIN` and `SHOW` shapes are accepted, and every function call must be on an allow-list of `pg_catalog` functions PostgreSQL declares side-effect free. This refuses the things a read-only transaction alone does not stop, such as `COPY ... TO PROGRAM`, `DO` blocks, and calls like `pg_terminate_backend()` or `pg_read_file()`. The list can be extended per connection with `allowed_functions`.
+- **PostgreSQL (both implementations)** – Every query is parsed with PostgreSQL's own grammar (`pglast`) before it leaves the server. Only `SELECT`, `EXPLAIN` and `SHOW` shapes are accepted, and explicit calls must pass the function allow-list. This refuses the things a read-only transaction alone does not stop, such as `COPY ... TO PROGRAM`, `DO` blocks, and calls like `pg_terminate_backend()` or `pg_read_file()`. The list can be extended per connection with `allowed_functions`.
 - **PostgreSQL (Python)** – Every statement runs inside one explicit transaction whose first statement is `SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ...`, the same shape the CLI uses. Nothing is session state, so the guarantees hold behind a transaction pooler such as PgBouncer. Connections also ask for `default_transaction_read_only=on` at startup and fall back without it when a pooler rejects the option. SELECT-shaped statements are read through a server-side cursor in batches.
 - **PostgreSQL (CLI)** – Queries are wrapped in a transaction that issues `SET TRANSACTION READ ONLY;` before execution. Only a single statement (plus optional trailing semicolon) is forwarded, and all `psql` invocations include `--single-transaction`, `-v ON_ERROR_STOP=1`, and `PGOPTIONS=-c default_transaction_read_only=on` for defence in depth.
-- **ClickHouse (Python)** – The driver sets `readonly=1` plus connection/query timeouts, forcing the server to reject any write or DDL attempt.
-- **ClickHouse (CLI)** – `clickhouse-client` is invoked with `--readonly=1`, `--max_execution_time`, and connection timeouts, turning the session into a read-only context.
-- **ClickHouse (both)** – A login whose profile already sets `readonly` refuses the client-side `readonly` and `max_execution_time` settings, and a profile constraint can lock either one. Before the first statement on a server, each connector reads `system.settings`, which every login can read, without any client-side settings, and sends only the settings the profile leaves changeable. A login whose profile locks `readonly` at 0 can be made read-only by nobody and is refused. The answer is remembered per server, and a statement is never re-run with weaker settings than it was first sent with.
+- **ClickHouse (both implementations)** – The client accepts read query forms including `SELECT`, `WITH … SELECT`, `SHOW`, `DESCRIBE`, `EXISTS`, and `EXPLAIN` of reads. It refuses unknown commands, writes, administration, backups, restores, and session changes. The command check uses tokens so keywords in strings and comments remain data.
+- **ClickHouse profiles** – Both implementations send `readonly=1` with every user query, even if the settings probe found mode 1 already locked. A profile locked to 0 or 2 is refused. Switch mode-2 logins to a dedicated mode-1 profile. A locked `max_execution_time` is omitted. Failed queries are never retried with weaker settings. Remove backup, restore, administration and unnecessary external-source privileges as well. See [ClickHouse query permissions](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries).
 
 The shared connector base also applies hard timeouts, giving the MCP server deterministic behaviour even if the database misbehaves.
 
@@ -44,7 +42,7 @@ settings as part of the connection configuration.
 implementations. An integer-valued float such as `10.0` is normalized to `10`;
 fractions such as `0.5` are rejected rather than truncated by a client. PostgreSQL
 limits this setting to 2,147,483,647 seconds. `query_timeout` may use positive
-fractional seconds for the application deadline.
+fractional seconds for the application deadline. PostgreSQL statement timeouts have a one-millisecond minimum so they cannot round down to disabled.
 
 ClickHouse queries must omit explicit output `FORMAT` clauses, including on
 `SHOW` and `EXPLAIN`; the connector selects the managed TSV format. Unsupported
@@ -58,9 +56,18 @@ When unquoted `FORMAT` is present, Unicode quote delimiters and ClickHouse-only
 whitespace are also refused because the parser tokenizes them differently. Use
 ASCII syntax or quote an identifier named `FORMAT`.
 
-Because bare names resolve through `search_path`, the guard also asks the server, right before the query, whether any bare function or operator it uses has a definition outside `pg_catalog` in a schema the session can see, and refuses the query if so. This matches on name only, so a visible `public.length(integer)` refuses `length('abc')` even though PostgreSQL would pick the catalog function; qualify explicit function calls as `pg_catalog.length(...)` or allow trusted functions through `allowed_functions`. Explicit operators can use `OPERATOR(pg_catalog.<operator>)`. Implicit comparisons in `BETWEEN`, `IN`, `CASE`, and `JOIN USING`/`NATURAL JOIN` have no operator to qualify; configure the PostgreSQL login role `search_path` without the reported schema instead. Resolving overloads client-side would mean reimplementing PostgreSQL's function resolution, so the guard stays conservative. The guard is still a filter, not a privilege boundary. It cannot see inside views, user-defined types or casts that already exist in the database, and it does not reduce what the configured login is allowed to do. Log in with a role that can only read (for PostgreSQL 14+, `pg_read_all_data`); a superuser login stays a superuser login.
+PostgreSQL also checks visible function and operator definitions in the query
+transaction. A visible `public.length(integer)` can cause `length('abc')` to be
+refused. Use `pg_catalog.length(...)` or `OPERATOR(pg_catalog.<operator>)`
+for explicit calls. Restrict the login's `search_path` to trusted schemas for
+implicit comparisons and field references. PostgreSQL can interpret a field as
+a function of a row. A qualified column that shares a name with an untrusted
+one-argument function may be refused. Use an unambiguous unqualified column
+when appropriate. Review inherited and PUBLIC execution rights, security-definer
+routines, views, casts and types. Client checks cannot inspect their behavior.
 
-See [READ_ONLY_ENFORCEMENT_MATRIX.md](READ_ONLY_ENFORCEMENT_MATRIX.md) for a statement-by-statement view of every write-capable command and the tests that enforce it.
+See the [enforcement matrix](READ_ONLY_ENFORCEMENT_MATRIX.md) for the controls
+and the tests that exercise them.
 
 ## Key Features
 
@@ -250,7 +257,13 @@ To allow a connection to access multiple databases, add an explicit allowlist:
 
 If you only set `db`, that single database is implicitly the allowlist.
 
-PostgreSQL connections refuse function calls outside the built-in allow-list. If a query legitimately needs another function, list it under `allowed_functions`, spelled as the catalog spells it. A `schema.name` entry permits both `schema.name(...)` and the bare `name(...)`, and pins the bare call to that schema: if another visible schema also defines the name, the query is refused. A bare entry permits only the bare call and trusts whatever it resolves to:
+For trusted PostgreSQL functions outside the built-in list, prefer
+`schema.name` entries under `allowed_functions` and call them explicitly.
+A bare call is accepted only when all visible definitions are in the listed
+schemas, including any catalog overloads. A bare entry grants only bare calls
+in a single visible schema and cannot authorize new catalog functions.
+Qualified entries take precedence. Each entry trusts **all overloads** of the
+name within its scope. Only grant names in schemas that trusted roles control.
 
 Entries match catalog spelling exactly, including case. PostgreSQL folds unquoted
 SQL names to lower case, so use `public.helper` for `public.helper()` and
