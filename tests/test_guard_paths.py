@@ -43,7 +43,7 @@ async def test_mcp_guard_preserves_data_schema_and_files(
         reads = [
             ("WITH t AS (SELECT u.id FROM users u) SELECT count(*) AS n FROM t", "n"),
             (
-                "SELECT (u).username AS login FROM users u ORDER BY u.id LIMIT 1",
+                "SELECT (u).email AS login FROM users u ORDER BY u.id LIMIT 1",
                 "login",
             ),
             (

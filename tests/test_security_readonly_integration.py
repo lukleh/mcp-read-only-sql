@@ -142,6 +142,149 @@ async def test_postgres_real_refuses_names_shadowed_on_search_path(
 @pytest.mark.security
 @pytest.mark.docker
 @pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query,function",
+    [
+        ("SELECT (0).pg_terminate_backend", "pg_catalog.pg_terminate_backend("),
+        ("SELECT ('/etc/hostname'::text).pg_read_file", "pg_catalog.pg_read_file(text)"),
+        (
+            "SELECT e.pg_read_file FROM unnest(ARRAY['/etc/hostname']) AS e",
+            "pg_catalog.pg_read_file(text)",
+        ),
+        (
+            (
+                "SELECT unnest.pg_read_file, "
+                "(SELECT 1 FROM (SELECT 1 AS pg_read_file) AS unnest) "
+                "FROM unnest(ARRAY['/etc/hostname'])"
+            ),
+            "pg_catalog.pg_read_file(text)",
+        ),
+        ("SELECT ('/etc/hostname'::text).pg_read_file.length", "pg_catalog.pg_read_file(text)"),
+        ("SELECT ('select null::tsvector'::text).ts_stat", "pg_catalog.ts_stat("),
+        ("SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+        ("SELECT ('x'::text).field_default", "public.field_default(text, integer)"),
+        ("SELECT u.user_secret FROM users u", "public.user_secret("),
+        ("SELECT ('x'::text).md5", "public.md5(text)"),
+        ("EXPLAIN ANALYZE SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+    ],
+)
+async def test_postgres_real_refuses_functions_called_through_field_notation(
+    implementation, query, function
+):
+    connector = _build_postgres_connector(implementation)
+
+    with pytest.raises(ReadOnlyQueryError) as exc_info:
+        await connector.execute_query(query)
+    assert function in str(exc_info.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        # public.username(users) exists, but a real column always wins.
+        "SELECT u.username FROM users u ORDER BY u.id",
+        "SELECT users.username FROM public.users",
+        "SELECT u.username FROM users u, generate_series(1, 1)",
+        "WITH c AS (SELECT u.username FROM users u) SELECT c.username FROM c",
+        "SELECT s.username FROM (SELECT username FROM users) s",
+        "SELECT ('x'::text).length",
+        "SELECT (u).email FROM users u",
+        "SELECT c.relname, c.oid, c.ctid FROM pg_catalog.pg_class c LIMIT 1",
+    ],
+)
+async def test_postgres_real_field_notation_check_keeps_columns_working(
+    implementation, query
+):
+    connector = _build_postgres_connector(implementation)
+
+    result = await connector.execute_query(query)
+    assert len(result.splitlines()) > 1
+    assert "called" not in result
+
+
+@pytest.fixture
+def postgres_login():
+    """A login that may write one table, plus an admin cursor to configure it."""
+    server = docker_test_server("postgresql")
+    try:
+        admin = psycopg2.connect(
+            host=server["host"], port=server["port"], dbname="testdb",
+            user="testuser", password="testpass", connect_timeout=5,
+        )
+    except psycopg2.OperationalError as exc:  # pragma: no cover - docker is absent
+        pytest.skip(f"PostgreSQL not reachable: {exc}")
+    admin.autocommit = True
+    name = f"lexing_{uuid4().hex[:12]}"
+    with admin.cursor() as cursor:
+        cursor.execute(f"CREATE ROLE {name} LOGIN PASSWORD 'testpass'")
+        try:
+            cursor.execute(f"CREATE TABLE public.{name} AS SELECT 1 AS id")
+            cursor.execute(f"ALTER TABLE public.{name} OWNER TO {name}")
+            yield cursor, name
+        finally:
+            cursor.execute(f"DROP TABLE public.{name}")
+            cursor.execute(f"DROP ROLE {name}")
+    admin.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    ("setting", "value", "opening"),
+    [
+        ("standard_conforming_strings", "off", r"'\''"),
+        ("client_encoding", "SJIS", "E'\u00c3\\'"),
+        ("client_encoding", "GBK", "E'\u3042\\'"),
+    ],
+)
+async def test_postgres_real_role_settings_cannot_split_a_string(
+    implementation, setting, value, opening, postgres_login
+):
+    """The server must see one string wherever the guard's parser saw one."""
+    cursor, name = postgres_login
+    cursor.execute(f"ALTER ROLE {name} SET {setting} = '{value}'")
+    connector = type(_build_postgres_connector(implementation))(
+        make_connection({**POSTGRES_BASE_CONFIG, "username": name})
+    )
+    payload = f"; commit; begin read write; delete from public.{name}; commit; --"
+    query = f"SELECT {opening}{payload}' AS text"
+    if setting == "client_encoding" and implementation == "python":
+        # psycopg2 encodes with the session encoding, so nothing is misread.
+        with pytest.raises((RuntimeError, UnicodeEncodeError)):
+            await connector.execute_query(query)
+    else:
+        assert payload in await connector.execute_query(query)
+    cursor.execute(f"SELECT count(*) FROM public.{name}")
+    assert cursor.fetchone() == (1,), "the query deleted rows"
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+async def test_postgres_real_allowed_function_needs_an_explicit_call(
+    implementation,
+):
+    connector = _build_postgres_connector(implementation)
+    config = make_connection(
+        {**POSTGRES_BASE_CONFIG, "allowed_functions": ["public.field_probe"]}
+    )
+    allowed = type(connector)(config)
+    assert "called" in await allowed.execute_query("SELECT public.field_probe('x'::text)")
+    with pytest.raises(ReadOnlyQueryError, match="field_probe"):
+        await allowed.execute_query("SELECT ('x'::text).field_probe")
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
 async def test_postgres_real_overload_of_catalog_name_is_refused_conservatively(
     implementation,
 ):

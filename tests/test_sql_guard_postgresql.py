@@ -464,3 +464,58 @@ def test_sql_json_syntax_is_checked_for_older_servers(expression, name):
     """Before these names became syntax, search_path resolved them."""
     sql = postgresql_shadow_query(f"SELECT {expression}")
     assert sql and f"ARRAY['{name}']::pg_catalog.name[]" in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (1).danger",
+        "SELECT ('x'::text).danger.length",
+        "SELECT (ARRAY['x'])[1].danger",
+        "SELECT e.danger FROM unnest(ARRAY['x']) AS e",
+        "SELECT unnest.danger FROM unnest(ARRAY['x'])",
+        "SELECT 1 FROM t ORDER BY (t.a).danger",
+        "EXPLAIN ANALYZE SELECT (1).danger",
+        # Decoys: another item of the same name does have the column.
+        (
+            "SELECT unnest.danger, (SELECT 1 FROM (SELECT 1 AS danger) AS unnest) "
+            "FROM unnest(ARRAY['x'])"
+        ),
+        (
+            "SELECT e.danger, (SELECT 1 FROM (SELECT 1 AS danger) AS e) "
+            "FROM unnest(ARRAY['x']) AS e"
+        ),
+        "SELECT e.danger FROM (SELECT 1 AS other) AS e",
+        "SELECT e.danger FROM (SELECT 1 AS danger) AS e(renamed)",
+        "WITH c AS (SELECT 1 AS other) SELECT c.danger FROM c",
+        "WITH c(renamed) AS (SELECT 1 AS danger) SELECT c.danger FROM c",
+        "SELECT u.danger FROM a JOIN b USING (id) AS u",
+    ],
+)
+def test_shadow_query_checks_field_notation(query):
+    """Names that may be calls stay in the check, whatever decoys the query has."""
+    sql = postgresql_shadow_query(query)
+    assert sql is not None and "'danger'" in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT danger FROM t",
+        "SELECT s.danger FROM (SELECT 1 AS danger) AS s",
+        "WITH c(danger) AS (SELECT 1) SELECT x.danger FROM c AS x(danger)",
+    ],
+)
+def test_shadow_query_skips_certain_columns(query):
+    assert postgresql_shadow_query(query) is None
+
+
+@pytest.mark.security
+def test_shadow_guard_block_tag_is_absent_from_the_names_it_checks():
+    """A quoted name must not be able to close the block early."""
+    sql = postgresql_shadow_query('SELECT (1)."$readonly_guard$ $readonly_guard_$ x"')
+    block = postgresql_shadow_guard_block(sql)
+    tag = block.split()[1]
+    assert tag not in sql and block.count(tag) == 2 and block.endswith(tag)

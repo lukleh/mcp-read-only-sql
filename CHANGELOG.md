@@ -22,13 +22,20 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   with every user query, including on locked mode-1 profiles. Logins locked
   to mode 2 must switch to mode 1. The minimum clickhouse-connect version
   is 0.7.19 for managed result streaming.
-- PostgreSQL checks possible computed fields and refuses ambiguous custom
-  function names. Sampling methods and qualified operator schemas are checked
-  as well. Qualify trusted helpers when a catalog overload exists.
+- PostgreSQL field notation no longer bypasses the function allow-list.
+  `(value).function` and `alias.function` call `function(value)`, which let a
+  query run functions the guard refuses in their normal spelling, such as
+  `pg_terminate_backend`, `pg_read_file`, `ts_stat` or a user-defined
+  `SECURITY DEFINER` function. Reported by Dennis Marchuk.
+- PostgreSQL refuses ambiguous custom function names. Sampling methods and
+  qualified operator schemas are checked as well. Qualify trusted helpers when
+  a catalog overload exists.
   Positive sub-millisecond statement timeouts now use one millisecond.
 - PostgreSQL pins `standard_conforming_strings` before the query is parsed, and
   the CLI also pins `client_encoding`. A role or database default that changed
-  either could turn part of a string literal into separate statements.
+  either could turn part of a string literal into function calls or separate
+  statements, including ones that commit writes. The
+  `standard_conforming_strings` case was reported by Dennis Marchuk.
 - PostgreSQL refuses `table_to_xml`, `schema_to_xml`, `database_to_xml` and
   their schema variants, which run SQL the guard cannot see. SQL/JSON functions
   and `merge_action` are checked for visible routines of the same name, because
