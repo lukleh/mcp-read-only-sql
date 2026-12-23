@@ -48,19 +48,19 @@ class Backend:
 
     def _exec(self, *command: str) -> str:
         done = subprocess.run(
-            ["docker", "exec", self.container, *command],
+            ["docker", "exec", "-e", "PGCLIENTENCODING=UTF8", self.container, *command],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False,
         )
         assert done.returncode == 0, done.stderr
         return done.stdout
 
-    def _client(self, query: str) -> list[str]:
+    def _client(self, query: str, database: str = "testdb") -> list[str]:
         if self.vendor == "postgresql":
-            return ["psql", "-U", "testuser", "-d", "testdb", "-v", "ON_ERROR_STOP=1", "-qtAc", query]
-        return ["clickhouse-client", "-u", "testuser", "--password", "testpass", "-d", "testdb", "-q", query]
+            return ["psql", "-U", "testuser", "-d", database, "-v", "ON_ERROR_STOP=1", "-qtAc", query]
+        return ["clickhouse-client", "-u", "testuser", "--password", "testpass", "-d", database, "-q", query]
 
-    def admin(self, query: str) -> str:
-        return self._exec(*self._client(query)).strip()
+    def admin(self, query: str, database: str = "testdb") -> str:
+        return self._exec(*self._client(query, database)).strip()
 
     def state(self) -> str:
         """Everything a query could have changed: data, schema, grants, files."""
@@ -486,6 +486,7 @@ def postgres_login():
     [
         ("standard_conforming_strings", "off", r"'\''"),
         ("client_encoding", "SJIS", "E'\u00c3\\'"),
+        ("client_encoding", "EUC_TW", r"'\''"),
         ("default_transaction_read_only", "off", r"'\''"),
     ],
 )
@@ -500,14 +501,52 @@ async def test_role_settings_cannot_smuggle_statements(
     async with running_server(
         tmp_path, connection(backend, implementation, username=name)
     ) as server:
-        query = f"SELECT {opening}{payload}' AS text"
-        if setting == "client_encoding" and implementation == "python":
-            # psycopg2 encodes with the session encoding and refuses this text.
-            await server.refuse("db", query)
-        else:
-            assert payload in await server.read("db", query)
+        assert payload in await server.read("db", f"SELECT {opening}{payload}' AS text")
+        assert await server.read("db", "SELECT 'žluťoučký 日本' AS text") == "text\nžluťoučký 日本"
         assert await server.read("db", r"SELECT 'a1' ~ '^\w\d$' AS hit") == "hit\nt"
         assert await server.read("db", f"SELECT id FROM public.{name}") == "id\n1"
+    assert backend.state() == before
+
+
+async def test_names_another_server_would_read_differently(implementation, tmp_path):
+    """Names resolve in the server's encoding and by the server's own grammar.
+
+    The database uses LATIN1, where PostgreSQL cuts long names later than the
+    guard's parser. The json_object() functions stand in for a server older
+    than version 16, which would call them.
+    """
+    backend = Backend("postgresql", private=False)
+    name = f"e2e_{uuid4().hex[:12]}"
+    long_name = "é" * 30 + "abc_secret"
+    before = backend.state()
+    backend.admin(f"CREATE DATABASE {name} ENCODING 'LATIN1' LOCALE 'C' TEMPLATE template0")
+    try:
+        for schema in ("normalize", "json_object"):
+            backend.admin(f"CREATE SCHEMA {schema}", database=name)
+        for function in (f'public."{long_name}"(text)', 'public."éprobe"(text)', "public.json_object()", "public.json_object(int)", "normalize.lower(text)", "json_object.lower(text)"):
+            backend.admin(
+                f"CREATE FUNCTION {function} RETURNS text LANGUAGE sql AS $$ SELECT 'called'::text $$",
+                database=name,
+            )
+        # The planted function is callable without the guard.
+        call = f"""SELECT ('x'::text)."{long_name}\""""
+        assert backend.admin(call, database=name) == "called"
+
+        async with running_server(tmp_path, connection(backend, implementation, db=name)) as server:
+            for query in (call, "SELECT ('x'::text).Éprobe", "SELECT 1 AS Été"):
+                assert "server_encoding LATIN1" in await server.refuse("db", query)
+            for query in ("SELECT ('x'::text).\"éprobe\"", "SELECT json_object()", "SELECT json_object(42)"):
+                assert "Read-only guard: public." in await server.refuse("db", query)
+            assert await server.read("db", "SELECT 'é' AS \"délai\"") == "délai\né"
+            # A schema may carry the name of a built-in function.
+            for query in ("SELECT normalize.lower('x')", "SELECT json_object.lower('x')"):
+                assert "allow-list" in await server.refuse("db", query)
+            system = "SELECT s.system AS name FROM ((SELECT 'linux' AS system) a CROSS JOIN (SELECT 1) b) s"
+            assert await server.read("db", system) == "name\nlinux"
+            qualified = "SELECT pg_catalog.json_object('{a,1}'::text[]) ->> 'a' AS a"
+            assert await server.read("db", qualified) == "a\n1"
+    finally:
+        backend.admin(f"DROP DATABASE {name} WITH (FORCE)")
     assert backend.state() == before
 
 

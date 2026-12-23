@@ -254,12 +254,7 @@ async def test_postgres_real_role_settings_cannot_split_a_string(
     )
     payload = f"; commit; begin read write; delete from public.{name}; commit; --"
     query = f"SELECT {opening}{payload}' AS text"
-    if setting == "client_encoding" and implementation == "python":
-        # psycopg2 encodes with the session encoding, so nothing is misread.
-        with pytest.raises((RuntimeError, UnicodeEncodeError)):
-            await connector.execute_query(query)
-    else:
-        assert payload in await connector.execute_query(query)
+    assert payload in await connector.execute_query(query)
     cursor.execute(f"SELECT count(*) FROM public.{name}")
     assert cursor.fetchone() == (1,), "the query deleted rows"
 

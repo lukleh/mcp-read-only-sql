@@ -207,6 +207,9 @@ class PostgreSQLPythonConnector(BaseConnector):
             "user": self.username,
             "password": self.password,
             "connect_timeout": self.connection_timeout,
+            # psycopg2 encodes the query with this. A role default could be an
+            # encoding that cannot represent it, or that Python does not know.
+            "client_encoding": "UTF8",
             "options": _STARTUP_OPTIONS,
         }
         try:

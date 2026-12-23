@@ -15,6 +15,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   with native literals and in read-only query plans. Python sends the output
   format for `EXPLAIN AST` in the HTTP header so the plan describes the
   submitted query and the TSV file retains its header.
+- The PostgreSQL Python connector works when a role or database sets a
+  `client_encoding` that cannot represent the query or that Python lacks.
+- PostgreSQL no longer refuses fields named `system` or `bernoulli` because of
+  the sampling methods, and `allowed_functions` applies to SQL/JSON names.
 
 ### Security
 
@@ -31,8 +35,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   qualified operator schemas are checked as well. Qualify trusted helpers when
   a catalog overload exists.
   Positive sub-millisecond statement timeouts now use one millisecond.
-- PostgreSQL pins `standard_conforming_strings` before the query is parsed, and
-  the CLI also pins `client_encoding`. A role or database default that changed
+- PostgreSQL pins `standard_conforming_strings` and `client_encoding` before the
+  query is parsed. A role or database default that changed
   either could turn part of a string literal into function calls or separate
   statements, including ones that commit writes. The
   `standard_conforming_strings` case was reported by Dennis Marchuk.
@@ -40,6 +44,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   their schema variants, which run SQL the guard cannot see. SQL/JSON functions
   and `merge_action` are checked for visible routines of the same name, because
   older servers resolve them through `search_path`.
+- On databases that do not use UTF-8, PostgreSQL queries with unquoted non-ASCII
+  names, or non-ASCII names longer than 63 bytes, are refused. Such a server
+  lowercases or cuts them differently from the guard and could find another
+  function.
 - ClickHouse line comments now end only at a line feed, as on the server. A
   carriage return could hide a command from the guard.
 - ClickHouse refuses `PARALLEL WITH`, which appends statements of any kind, and

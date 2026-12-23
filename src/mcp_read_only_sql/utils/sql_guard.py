@@ -164,6 +164,11 @@ _JSON_FUNCTIONS = {
     enums.JsonExprOp.JSON_QUERY_OP: "json_query",
     enums.JsonExprOp.JSON_VALUE_OP: "json_value",
 }
+# The grammar adds pg_catalog to these calls even when the query did not.
+_IMPLIED_CATALOG_TOKENS = {"JSON_OBJECT", "NORMALIZE"}
+
+# PostgreSQL cuts longer identifiers. The guard counts UTF-8 bytes.
+_MAX_IDENTIFIER_BYTES = 63
 
 _STATEMENT_LABELS = {
     "CallStmt": "CALL",
@@ -220,7 +225,7 @@ def postgresql_statement_is_select(query: str) -> bool:
     and SHOW cannot, and their output is small enough to fetch at once.
     """
 
-    _, statement = _parse_postgresql_statement(query)
+    _, statement, _ = _parse_postgresql_statement(query)
     return isinstance(statement, ast.SelectStmt)
 
 
@@ -251,6 +256,15 @@ def postgresql_shadow_query(
     _, policy = _analyze(query, allowed_functions)
     parts = []
     checks = []
+    if policy.encoding_dependent:
+        # The guard reads names as UTF-8. A server with another encoding can
+        # lowercase or cut these ones differently and find another function.
+        parts.append(
+            "SELECT 'names that server_encoding ' OPERATOR(pg_catalog.||) "
+            "pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.||) "
+            "' can change (quote non-ASCII names and keep them within 63 bytes)' AS shadow "
+            "WHERE pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.<>) 'UTF8'"
+        )
     if policy.fields or policy.columns:
         checks.append(_computed_field_check(policy))
     if policy.sample_methods:
@@ -339,13 +353,32 @@ def postgresql_shadow_guard_block(shadow_query: str) -> str:
 def _analyze(
     query: str, allowed_functions: Iterable[str]
 ) -> tuple[str, _ReadOnlyPolicy]:
-    stripped, statement = _parse_postgresql_statement(query)
-    policy = _ReadOnlyPolicy(frozenset(allowed_functions))
+    stripped, statement, tokens = _parse_postgresql_statement(query)
+    policy = _ReadOnlyPolicy(
+        frozenset(allowed_functions),
+        frozenset(token.start for token in tokens if token.name in _IMPLIED_CATALOG_TOKENS),
+    )
+    policy.encoding_dependent = any(
+        token.name in {"IDENT", "UIDENT"}
+        and _depends_on_encoding(stripped[token.start : token.end + 1])
+        for token in tokens
+    )
     policy(statement)
     return stripped, policy
 
 
-def _parse_postgresql_statement(query: str) -> tuple[str, ast.Node]:
+def _depends_on_encoding(identifier: str) -> bool:
+    """Whether a server that does not use UTF-8 may read this name differently."""
+    escaped = identifier[:2].upper() == "U&"
+    if identifier.isascii() and not escaped:
+        return False
+    if not escaped and not identifier.startswith('"'):
+        return True
+    # An escape is never shorter than the character it stands for.
+    return len(identifier.encode()) - len('""') > _MAX_IDENTIFIER_BYTES
+
+
+def _parse_postgresql_statement(query: str) -> tuple[str, ast.Node, list]:
     """Use PostgreSQL's grammar and lexer for every PostgreSQL input path."""
     if query is None:
         raise ReadOnlyQueryError("Query must not be None")
@@ -377,7 +410,7 @@ def _parse_postgresql_statement(query: str) -> tuple[str, ast.Node]:
     statement = statements[0].stmt
     if statement is None:
         raise ReadOnlyQueryError("Query must contain a SQL statement")
-    return stripped, statement
+    return stripped, statement, tokens
 
 
 def _literal(value: str) -> str:
@@ -410,10 +443,12 @@ def _computed_field_check(policy: _ReadOnlyPolicy) -> str:
             "AND a.attname OPERATOR(pg_catalog.=) f.field_name AND NOT a.attisdropped))"
         )
     # Include defaults and variadics. Custom exceptions require explicit calls.
+    # SQL has no values of type internal, so no field can reach those.
     unsafe = names - PG_CATALOG_ALLOWED_FUNCTIONS
     return (
         f"(p.proname OPERATOR(pg_catalog.=) ANY ({_name_array(names)}) "
         "AND p.pronargs OPERATOR(pg_catalog.>) 0 "
+        "AND p.proargtypes[0] OPERATOR(pg_catalog.<>) 'pg_catalog.internal'::pg_catalog.regtype "
         "AND (p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults "
         "OPERATOR(pg_catalog.<=) 1 OR p.provariadic OPERATOR(pg_catalog.<>) 0) "
         "AND (n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' "
@@ -491,9 +526,13 @@ def _field_source(ancestors: visitors.Ancestor, qualifier: str):
 class _ReadOnlyPolicy(visitors.Visitor):
     """Walk the parse tree and refuse anything outside the read-only policy."""
 
-    def __init__(self, extra_functions: frozenset[str]):
+    def __init__(
+        self, extra_functions: frozenset[str], implied_catalog: frozenset[int] = frozenset()
+    ):
         super().__init__()
         self.visit = self._visit_node
+        self._implied_catalog = implied_catalog
+        self.encoding_dependent = False
         # A qualified exception takes precedence over a bare one.
         self._extra_qualified = frozenset(
             tuple(f.rsplit(".", 1)) for f in extra_functions if "." in f
@@ -517,11 +556,25 @@ class _ReadOnlyPolicy(visitors.Visitor):
             self._check_statement(node)
         name = _SYNTAX_FUNCTIONS.get(type(node).__name__)
         if name is not None:
-            self.bare_functions.add(name)
+            self._use_bare(name)
+
+    def visit_JsonObjectConstructor(self, ancestors, node):
+        # Key and value pairs are a syntax error on servers that predate them.
+        if not node.exprs:
+            self._use_bare("json_object")
 
     def visit_JsonFuncExpr(self, ancestors, node):
         if node.op in _JSON_FUNCTIONS:
-            self.bare_functions.add(_JSON_FUNCTIONS[node.op])
+            self._use_bare(_JSON_FUNCTIONS[node.op])
+
+    def _use_bare(self, name: str) -> None:
+        """Record a name that search_path resolves, with its configured exception."""
+        if name in self._extra_bare and name not in self._pinned:
+            self.custom_bare.add(name)
+            return
+        self.bare_functions.add(name)
+        for schema in self._pinned.get(name, ()):
+            self.pinned_schemas.add((name, schema))
 
     def visit_SelectStmt(self, ancestors, node):
         if node.lockingClause:
@@ -555,6 +608,9 @@ class _ReadOnlyPolicy(visitors.Visitor):
 
     def visit_FuncCall(self, ancestors, node):
         parts = [str(part.sval) for part in node.funcname]
+        # The same words can also name a schema, as in normalize.lower('x').
+        if node.location in self._implied_catalog and parts[:-1] == ["pg_catalog"]:
+            parts = parts[-1:]
         qualified = ".".join(parts)
         name = _strip_pg_catalog(parts)
         if name in _EXCLUDED_FUNCTIONS:
@@ -565,17 +621,12 @@ class _ReadOnlyPolicy(visitors.Visitor):
             return
         if name is None:
             raise ReadOnlyQueryError(_function_message(qualified))
-        if len(parts) == 1 and name in self._extra_bare and name not in self._pinned:
-            self.custom_bare.add(name)
-            return
         if name not in PG_CATALOG_ALLOWED_FUNCTIONS and not (
-            len(parts) == 1 and name in self._pinned
+            len(parts) == 1 and (name in self._pinned or name in self._extra_bare)
         ):
             raise ReadOnlyQueryError(_function_message(qualified))
         if len(parts) == 1:
-            self.bare_functions.add(name)
-            for schema in self._pinned.get(name, ()):
-                self.pinned_schemas.add((name, schema))
+            self._use_bare(name)
 
     def visit_A_Expr(self, ancestors, node):
         self.bare_operators.update(_BETWEEN_OPERATORS.get(node.kind, ()))

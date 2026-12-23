@@ -138,6 +138,7 @@ class TestTransaction:
 
         assert await connector.execute_query("SELECT 1") == "col\n1"
 
+        assert log[0][1]["client_encoding"] == "UTF8", "a role default must not apply"
         (conn,) = connections
         assert conn.autocommit is False, "psycopg2 must open a transaction"
         first, *rest = _executed(log)

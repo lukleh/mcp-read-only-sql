@@ -23,7 +23,7 @@ Successful query results are written to `state_dir/results` with `0600` permissi
 ### How Read-Only Is Enforced
 
 - **PostgreSQL (both implementations)** – Every query is parsed with PostgreSQL's own grammar (`pglast`) before it leaves the server. Only `SELECT`, `EXPLAIN` and `SHOW` shapes are accepted, and explicit calls must pass the function allow-list. This refuses the things a read-only transaction alone does not stop, such as `COPY ... TO PROGRAM`, `DO` blocks, and calls like `pg_terminate_backend()` or `pg_read_file()`. The list can be extended per connection with `allowed_functions`.
-- **PostgreSQL (Python)** – Every statement runs inside one explicit transaction whose first statement is `SET TRANSACTION READ ONLY; SET LOCAL standard_conforming_strings = on; SET LOCAL statement_timeout = ...`, so the server splits string literals the way the guard did. Nothing is session state, so the guarantees hold behind a transaction pooler such as PgBouncer. Connections also ask for `default_transaction_read_only=on` at startup and fall back without it when a pooler rejects the option. SELECT-shaped statements are read through a server-side cursor in batches.
+- **PostgreSQL (Python)** – Every statement runs inside one explicit transaction whose first statement is `SET TRANSACTION READ ONLY; SET LOCAL standard_conforming_strings = on; SET LOCAL statement_timeout = ...`, and the connection uses `client_encoding=UTF8`, so the server splits string literals the way the guard did. Nothing is session state, so the guarantees hold behind a transaction pooler such as PgBouncer. Connections also ask for `default_transaction_read_only=on` at startup and fall back without it when a pooler rejects the option. SELECT-shaped statements are read through a server-side cursor in batches.
 - **PostgreSQL (CLI)** – Queries are wrapped in a transaction that issues `SET TRANSACTION READ ONLY;` and pins `client_encoding` and `standard_conforming_strings` in a separate command before the query is parsed. Only a single statement (plus optional trailing semicolon) is forwarded, and all `psql` invocations include `--single-transaction`, `-v ON_ERROR_STOP=1`, and `PGOPTIONS=-c default_transaction_read_only=on` for defence in depth.
 - **ClickHouse (both implementations)** – The client accepts read query forms including `SELECT`, `WITH … SELECT`, `SHOW`, `DESCRIBE`, `EXISTS`, and `EXPLAIN` of reads. It refuses unknown commands, writes, administration, backups, restores, and session changes. It also refuses `PARALLEL WITH` and `SETTINGS` clauses at any depth; `SHOW SETTINGS` and `system.settings` still work. The command check uses tokens so keywords in strings and comments remain data.
 - **ClickHouse profiles** – Both implementations send `readonly=1` with every user query, even if the settings probe found mode 1 already locked. A profile locked to 0 or 2 is refused. Switch mode-2 logins to a dedicated mode-1 profile. A locked `max_execution_time` is omitted. Failed queries are never retried with weaker settings. Remove backup, restore, administration and unnecessary external-source privileges as well. See [ClickHouse query permissions](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries).
@@ -54,6 +54,10 @@ ClickHouse literals. When a possible output clause needs a dialect parse,
 the guard treats hex and bit literals as strings in the parser copy only.
 Ambiguous uses alongside Unicode quote delimiters or ClickHouse-only
 whitespace can still require quoting the identifier as `"format"`.
+
+On PostgreSQL databases that do not use UTF-8, quote names that contain
+non-ASCII letters and keep them within 63 bytes. The server could otherwise
+read them differently from the guard.
 
 PostgreSQL also checks visible function and operator definitions in the query
 transaction. A visible `public.length(integer)` can cause `length('abc')` to be

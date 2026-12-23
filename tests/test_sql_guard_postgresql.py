@@ -456,6 +456,11 @@ def test_xml_export_functions_that_run_sql_are_refused(scope, kind, prefix):
     ("json_scalar(1)", "json_scalar"),
     ("json_serialize('{}')", "json_serialize"),
     ("json_array(1)", "json_array"),
+    ("json_object()", "json_object"),
+    ("json_object(42)", "json_object"),
+    ("JSON_OBJECT /* c */ (42)", "json_object"),
+    ("'ž', json_object(42)", "json_object"),
+    ("normalize('a')", "normalize"),
     ("json_arrayagg(1)", "json_arrayagg"),
     ("json_objectagg('k': 1)", "json_objectagg"),
     ("merge_action()", "merge_action"),
@@ -519,3 +524,68 @@ def test_shadow_guard_block_tag_is_absent_from_the_names_it_checks():
     block = postgresql_shadow_guard_block(sql)
     tag = block.split()[1]
     assert tag not in sql and block.count(tag) == 2 and block.endswith(tag)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("call", ["json_object('{a,1}'::text[])", "normalize('a')"])
+def test_written_catalog_prefix_needs_no_shadow_check(call):
+    assert postgresql_shadow_query(f"SELECT pg_catalog.{call}") is None
+
+
+@pytest.mark.parametrize("call", ["JSON_OBJECT('k': 1)", "JSON_ARRAY(SELECT 1)"])
+def test_syntax_older_servers_reject_needs_no_shadow_check(call):
+    assert postgresql_shadow_query(f"SELECT {call}") is None
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("schema", ["normalize", "json_object", "NORMALIZE . pg_catalog"])
+@pytest.mark.parametrize("allowed", [(), ("lower",), ("public.lower",)])
+def test_keyword_used_as_a_schema_name_is_not_the_catalog(schema, allowed):
+    query = f"SELECT {schema}.lower('x')"
+    with pytest.raises(ReadOnlyQueryError, match="allow-list"):
+        sanitize_postgresql_read_only_sql(query, allowed)
+
+
+@pytest.mark.parametrize("schema", ["normalize", "json_object"])
+def test_exception_for_a_schema_named_like_a_keyword(schema):
+    assert postgresql_shadow_query(f"SELECT {schema}.lower('x')", [f"{schema}.lower"]) is None
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("call", "name"), [("json('{}')", "json"), ("json_value('{}', '$.a')", "json_value")])
+def test_allowed_functions_apply_to_sql_json_syntax(call, name):
+    sql = postgresql_shadow_query(f"SELECT {call}", [f"public.{name}"])
+    assert sql and f"p.proname OPERATOR(pg_catalog.=) '{name}'" in sql and "'public'" in sql
+    sql = postgresql_shadow_query(f"SELECT {call}", [name])
+    assert sql and "count(DISTINCT n.oid)" in sql
+
+
+def test_field_check_skips_routines_sql_cannot_reach_through_a_field():
+    sql = postgresql_shadow_query("SELECT x.system FROM (SELECT * FROM users) x")
+    assert sql and "p.proargtypes[0] OPERATOR(pg_catalog.<>) 'pg_catalog.internal'" in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("name", [
+    "Éprobe",
+    "éprobe",
+    '"' + "é" * 30 + 'abc_secret"',
+    'U&"' + r"\00e9" * 32 + '"',
+    'u&"' + r"\00e9" * 32 + '"',
+    '"' + "\u00e9" * 32 + '"',
+])
+def test_names_other_server_encodings_can_change_are_checked(name):
+    """PostgreSQL lowercases and cuts names in the server's encoding."""
+    sql = postgresql_shadow_query(f"SELECT 1 AS {name}")
+    assert sql and "('server_encoding') OPERATOR(pg_catalog.<>) 'UTF8'" in sql
+
+
+@pytest.mark.parametrize("query", [
+    'SELECT 1 AS "příjem"',
+    "SELECT 'žluťoučký' AS name -- příjem",
+    "SELECT 1 AS " + "a" * 80,
+    'SELECT 1 AS "a' + "\u00e9" * 31 + '"',
+    r'SELECT 1 AS U&"p\0159\00edjem"',
+])
+def test_names_every_server_encoding_reads_alike_need_no_check(query):
+    assert postgresql_shadow_query(query) is None

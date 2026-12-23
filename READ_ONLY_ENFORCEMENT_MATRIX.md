@@ -32,9 +32,9 @@ extensions affect the remaining behavior.
 - Python: psycopg2 runs every statement inside one transaction whose first
   statement is `SET TRANSACTION READ ONLY; SET LOCAL
   standard_conforming_strings = on; SET LOCAL statement_timeout = ...`,
-  followed by the shadow-name check and then the query. psycopg2 encodes the
-  query with the session encoding, so that setting needs no pin. Nothing is
-  session state, so a transaction pooler that hands
+  followed by the shadow-name check and then the query. The connection asks
+  for `client_encoding=UTF8`, which psycopg2 then uses to encode the query.
+  Nothing is session state, so a transaction pooler that hands
   consecutive statements to different server connections cannot separate
   the guard from the query. The connection also asks for
   `options='-c default_transaction_read_only=on'` at startup and, like the
@@ -127,6 +127,11 @@ reference. An unresolved reference elsewhere still requires the function
 check. Wildcards, ambiguous scopes, recursive CTEs and parenthesized composite
 expressions may still receive a conservative refusal. The checks run in the
 query transaction and assume trusted schemas and stable definitions.
+
+The guard reads names as UTF-8. On a database with another `server_encoding`,
+PostgreSQL can lowercase unquoted non-ASCII letters and cuts long names at a
+different character. There the guard refuses unquoted non-ASCII names and
+non-ASCII names longer than 63 bytes in UTF-8. Quoted shorter names work.
 
 Unqualified `TABLESAMPLE` methods are checked for a visible non-catalog
 handler with the exact `internal` argument. A same-named scalar overload
