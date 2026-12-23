@@ -79,10 +79,16 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
             # makes it read-only before the statement runs. The statement
             # timeout is capped at the hard timeout: when psql is killed at
             # the hard timeout, the server ends the statement by then too.
-            statement_timeout_ms = int(min(self.query_timeout, self.hard_timeout) * 1000)
+            statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
+            # PostgreSQL parses a whole -c string before running any of it, so
+            # these must arrive separately to govern how the query is lexed.
+            setup_query = (
+                "SET TRANSACTION READ ONLY; "
+                "SET LOCAL client_encoding = 'UTF8'; "
+                "SET LOCAL standard_conforming_strings = on; "
+                f"SET LOCAL statement_timeout = {statement_timeout_ms}"
+            )
             wrapped_query = f"""
-                SET TRANSACTION READ ONLY;
-                SET LOCAL statement_timeout = {statement_timeout_ms};
                 {shadow_guard}
                 {sanitized_query};
             """
@@ -113,6 +119,8 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
                 "--csv",  # CSV quoting rules, no footer
                 "-P",
                 "csv_fieldsep=\t",  # Tab as the field separator
+                "-c",
+                setup_query,
                 "-c",
                 wrapped_query,  # Query to execute
             ]

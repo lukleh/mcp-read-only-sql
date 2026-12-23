@@ -239,7 +239,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         a statement the caller will not wait for is ended by the server.
         The transaction is rolled back when the block ends.
         """
-        statement_timeout_ms = int(min(self.query_timeout, self.hard_timeout) * 1000)
+        statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
         if cancellation is not None:
             cancellation.check()
         conn = self._connect(host, port, database)
@@ -253,6 +253,7 @@ class PostgreSQLPythonConnector(BaseConnector):
                     cancellation.check()
                 cursor.execute(
                     "SET TRANSACTION READ ONLY; "
+                    "SET LOCAL standard_conforming_strings = on; "
                     f"SET LOCAL statement_timeout = {statement_timeout_ms}"
                 )
                 self._reject_shadowed_names(cursor, shadow_query)

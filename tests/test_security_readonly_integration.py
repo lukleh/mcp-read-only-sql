@@ -238,6 +238,64 @@ async def test_postgres_real_field_notation_check_keeps_columns_working(
     assert "called" not in result
 
 
+@pytest.fixture
+def postgres_login():
+    """A login that may write one table, plus an admin cursor to configure it."""
+    server = docker_test_server("postgresql")
+    try:
+        admin = psycopg2.connect(
+            host=server["host"], port=server["port"], dbname="testdb",
+            user="testuser", password="testpass", connect_timeout=5,
+        )
+    except psycopg2.OperationalError as exc:  # pragma: no cover - docker is absent
+        pytest.skip(f"PostgreSQL not reachable: {exc}")
+    admin.autocommit = True
+    name = f"lexing_{uuid4().hex[:12]}"
+    with admin.cursor() as cursor:
+        cursor.execute(f"CREATE ROLE {name} LOGIN PASSWORD 'testpass'")
+        try:
+            cursor.execute(f"CREATE TABLE public.{name} AS SELECT 1 AS id")
+            cursor.execute(f"ALTER TABLE public.{name} OWNER TO {name}")
+            yield cursor, name
+        finally:
+            cursor.execute(f"DROP TABLE public.{name}")
+            cursor.execute(f"DROP ROLE {name}")
+    admin.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    ("setting", "value", "opening"),
+    [
+        ("standard_conforming_strings", "off", r"'\''"),
+        ("client_encoding", "SJIS", "E'\u00c3\\'"),
+        ("client_encoding", "GBK", "E'\u3042\\'"),
+    ],
+)
+async def test_postgres_real_role_settings_cannot_split_a_string(
+    implementation, setting, value, opening, postgres_login
+):
+    """The server must see one string wherever the guard's parser saw one."""
+    cursor, name = postgres_login
+    cursor.execute(f"ALTER ROLE {name} SET {setting} = '{value}'")
+    connector = type(_build_postgres_connector(implementation))(
+        make_connection({**POSTGRES_BASE_CONFIG, "username": name})
+    )
+    payload = f"; commit; begin read write; delete from public.{name}; commit; --"
+    query = f"SELECT {opening}{payload}' AS text"
+    if setting == "client_encoding" and implementation == "python":
+        # psycopg2 encodes with the session encoding, so nothing is misread.
+        with pytest.raises((RuntimeError, UnicodeEncodeError)):
+            await connector.execute_query(query)
+    else:
+        assert payload in await connector.execute_query(query)
+    cursor.execute(f"SELECT count(*) FROM public.{name}")
+    assert cursor.fetchone() == (1,), "the query deleted rows"
+
+
 @pytest.mark.anyio
 @pytest.mark.security
 @pytest.mark.docker

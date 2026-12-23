@@ -141,24 +141,26 @@ class TestTransaction:
         (conn,) = connections
         assert conn.autocommit is False, "psycopg2 must open a transaction"
         first, *rest = _executed(log)
-        assert first.startswith("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ")
+        assert first.startswith("SET TRANSACTION READ ONLY; ")
+        assert "SET LOCAL standard_conforming_strings = on; " in first
         assert first.endswith(str(int(postgres_config.query_timeout * 1000)))
         assert rest[-1] == "SELECT 1"
         assert log[-2:] == [("rollback",), ("close_connection",)]
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("seconds", "milliseconds"), [(120, 2000), (0.0001, 1)])
     async def test_statement_timeout_is_capped_at_the_hard_timeout(
-        self, postgres_config, monkeypatch
+        self, postgres_config, monkeypatch, seconds, milliseconds
     ):
         """A statement the caller will not wait for is ended by the server."""
         log, _ = _fake_connect(monkeypatch)
         connector = PostgreSQLPythonConnector(postgres_config)
-        connector.query_timeout = 120
+        connector.query_timeout = seconds
         connector.hard_timeout = 2
 
         await connector.execute_query("SELECT 1")
 
-        assert _executed(log)[0].endswith("SET LOCAL statement_timeout = 2000")
+        assert _executed(log)[0].endswith(f"SET LOCAL statement_timeout = {milliseconds}")
 
     @pytest.mark.anyio
     async def test_startup_option_is_sent_and_dropped_only_when_rejected(

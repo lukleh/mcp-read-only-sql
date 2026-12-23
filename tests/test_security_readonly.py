@@ -174,17 +174,22 @@ async def test_postgresql_cli_includes_readonly_flags(postgres_config, monkeypat
     assert "--single-transaction" in cmd
     assert "-v" in cmd and "ON_ERROR_STOP=1" in cmd
     assert "-q" in cmd and "--csv" in cmd and "csv_fieldsep=\t" in cmd
-    command_string = cmd[cmd.index("-c") + 1]
-    assert "SELECT 1 as test" in command_string
-    assert command_string.lstrip().startswith("SET TRANSACTION READ ONLY;")
-    assert "BEGIN" not in command_string and "COMMIT" not in command_string
+    # The server parses each -c string as a whole. The settings that decide
+    # how the query is lexed must therefore precede it in their own string.
+    setup, statement = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-c"]
+    assert setup.startswith("SET TRANSACTION READ ONLY;")
+    assert "SET LOCAL client_encoding = 'UTF8';" in setup
+    assert "SET LOCAL standard_conforming_strings = on;" in setup
+    assert "SELECT 1 as test" in statement and "SELECT" not in setup
+    assert not any(word in setup + statement for word in ("BEGIN", "COMMIT"))
     env = captured["env"]
     assert "default_transaction_read_only=on" in env.get("PGOPTIONS", "")
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("seconds", "milliseconds"), [(120, 2000), (0.0001, 1)])
 async def test_postgresql_cli_caps_statement_timeout_at_hard_timeout(
-    postgres_config, monkeypatch
+    postgres_config, monkeypatch, seconds, milliseconds
 ):
     """A statement psql will be killed away from is ended by the server too."""
 
@@ -197,12 +202,12 @@ async def test_postgresql_cli_caps_statement_timeout_at_hard_timeout(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
 
     connector = PostgreSQLCLIConnector(postgres_config)
-    connector.query_timeout = 120
+    connector.query_timeout = seconds
     connector.hard_timeout = 2
     await connector.execute_query("SELECT 1")
 
     command_string = captured["cmd"][captured["cmd"].index("-c") + 1]
-    assert "SET LOCAL statement_timeout = 2000;" in command_string
+    assert command_string.endswith(f"SET LOCAL statement_timeout = {milliseconds}")
 
 
 @pytest.mark.anyio

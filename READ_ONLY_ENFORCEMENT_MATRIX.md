@@ -29,19 +29,22 @@ Legend:
   tree must be `SELECT`, `EXPLAIN` or `SHOW`; every function call must be on
   the allow-list of `pg_catalog` functions PostgreSQL declares `IMMUTABLE` or
   `STABLE` (plus a short reviewed list of read-only volatile ones, minus
-  `txid_current`, `pg_current_xact_id` and `ts_rewrite`), extended per
+  `txid_current`, `pg_current_xact_id`, `ts_rewrite` and the
+  `table_to_xml` family), extended per
   connection by `allowed_functions`. Operators and `TABLESAMPLE` methods
   outside `pg_catalog` are refused too. This is the layer that stops what a
   read-only transaction does not.
-- CLI: `psql --single-transaction` opens the transaction and the command
-  string starts with `SET TRANSACTION READ ONLY;` before the sanitized single
-  statement. `psql` always runs with `-v ON_ERROR_STOP=1` and
+- CLI: `psql --single-transaction` opens the transaction and a first
+  command sends `SET TRANSACTION READ ONLY;` and pins `client_encoding`,
+  `standard_conforming_strings` and `statement_timeout`. The sanitized single
+  statement follows in its own command, so it is parsed under those settings. `psql` always runs with `-v ON_ERROR_STOP=1` and
   `PGOPTIONS=-c default_transaction_read_only=on`. Output is read with `-q`
   and `--csv` (tab separator), so stdout carries only the header and the
   rows, fields containing a tab, a quote or a line break are quoted, and no
   line is filtered client-side.
 - Python: psycopg2 runs every statement inside one transaction whose first
-  statement is `SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ...`,
+  statement is `SET TRANSACTION READ ONLY; SET LOCAL
+  standard_conforming_strings = on; SET LOCAL statement_timeout = ...`,
   followed by the shadow-name check and then the query, the same shape as
   the CLI. Nothing is session state, so a transaction pooler that hands
   consecutive statements to different server connections cannot separate

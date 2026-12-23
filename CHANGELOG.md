@@ -17,6 +17,20 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   names. A query is also refused when the guard cannot tell a column from a
   visible function of the same name; select the column without its table alias
   or rename it. Reported by Dennis Marchuk.
+- PostgreSQL pins `standard_conforming_strings` before the query is parsed, and
+  the CLI also pins `client_encoding`. A role or database default that changed
+  either could turn part of a string literal into function calls or separate
+  statements, including ones that commit writes. The
+  `standard_conforming_strings` case was reported by Dennis Marchuk.
+- PostgreSQL refuses `table_to_xml`, `schema_to_xml`, `database_to_xml` and
+  their schema variants, which run SQL the guard cannot see. SQL/JSON functions
+  and `merge_action` are checked for visible routines of the same name, because
+  older servers resolve them through `search_path`.
+
+### Fixed
+
+- Positive sub-millisecond PostgreSQL statement timeouts now use one
+  millisecond instead of disabling the server-side timeout.
 
 ## [0.9.1] - 2026-12-10
 

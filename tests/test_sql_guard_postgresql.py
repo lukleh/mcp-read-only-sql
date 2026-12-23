@@ -479,3 +479,40 @@ def test_shadow_guard_block_raises_with_the_marker():
     block = postgresql_shadow_guard_block("SELECT 'x' AS shadow")
     assert block.startswith("DO $readonly_guard$")
     assert f"RAISE EXCEPTION '{SHADOW_GUARD_PREFIX} %" in block
+
+
+@pytest.mark.security
+def test_shadow_guard_block_tag_is_absent_from_the_names_it_checks():
+    """A quoted name must not be able to close the block early."""
+    sql = postgresql_shadow_query('SELECT (1)."$readonly_guard$ $readonly_guard_$ x"')
+    block = postgresql_shadow_guard_block(sql)
+    tag = block.split()[1]
+    assert tag not in sql and block.count(tag) == 2 and block.endswith(tag)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("scope", ["table", "schema", "database"])
+@pytest.mark.parametrize("kind", ["xml", "xmlschema", "xml_and_xmlschema"])
+@pytest.mark.parametrize("prefix", ["", "pg_catalog."])
+def test_xml_export_functions_that_run_sql_are_refused(scope, kind, prefix):
+    with pytest.raises(ReadOnlyQueryError, match="excluded"):
+        sanitize_postgresql_read_only_sql(f"SELECT {prefix}{scope}_to_{kind}('x', true, false, '')")
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("expression", "name"), [
+    ("json_value('{}', '$.a')", "json_value"),
+    ("json_query('{}', '$.a')", "json_query"),
+    ("json_exists('{}', '$.a')", "json_exists"),
+    ("json('{}')", "json"),
+    ("json_scalar(1)", "json_scalar"),
+    ("json_serialize('{}')", "json_serialize"),
+    ("json_array(1)", "json_array"),
+    ("json_arrayagg(1)", "json_arrayagg"),
+    ("json_objectagg('k': 1)", "json_objectagg"),
+    ("merge_action()", "merge_action"),
+])
+def test_sql_json_syntax_is_checked_for_older_servers(expression, name):
+    """Before these names became syntax, search_path resolved them."""
+    sql = postgresql_shadow_query(f"SELECT {expression}")
+    assert sql and f"ARRAY['{name}']::pg_catalog.name[]" in sql
