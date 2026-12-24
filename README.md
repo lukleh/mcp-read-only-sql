@@ -26,7 +26,7 @@ Successful query results are written to `state_dir/results` with `0600` permissi
 - **PostgreSQL (Python)** – Every statement runs inside one explicit transaction whose first statement is `SET TRANSACTION READ ONLY; SET LOCAL standard_conforming_strings = on; SET LOCAL statement_timeout = ...`, and the connection uses `client_encoding=UTF8`, so the server splits string literals the way the guard did. Nothing is session state, so the guarantees hold behind a transaction pooler such as PgBouncer. Connections also ask for `default_transaction_read_only=on` at startup and fall back without it when a pooler rejects the option. SELECT-shaped statements are read through a server-side cursor in batches.
 - **PostgreSQL (CLI)** – Queries are wrapped in a transaction that issues `SET TRANSACTION READ ONLY;` and pins `client_encoding` and `standard_conforming_strings` in a separate command before the query is parsed. Only a single statement (plus optional trailing semicolon) is forwarded, and all `psql` invocations include `--single-transaction`, `-v ON_ERROR_STOP=1`, and `PGOPTIONS=-c default_transaction_read_only=on` for defence in depth.
 - **ClickHouse (both implementations)** – The client accepts read query forms including `SELECT`, `WITH … SELECT`, `SHOW`, `DESCRIBE`, `EXISTS`, and `EXPLAIN` of reads. It refuses unknown commands, writes, administration, backups, restores, and session changes. It also refuses `PARALLEL WITH` and `SETTINGS` clauses at any depth; `SHOW SETTINGS` and `system.settings` still work. The command check uses tokens so keywords in strings and comments remain data.
-- **ClickHouse profiles** – Both implementations send `readonly=1` with every user query, even if the settings probe found mode 1 already locked. A profile locked to 0 or 2 is refused. Switch mode-2 logins to a dedicated mode-1 profile. A locked `max_execution_time` is omitted. Failed queries are never retried with weaker settings. Remove backup, restore, administration and unnecessary external-source privileges as well. See [ClickHouse query permissions](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries).
+- **ClickHouse profiles** – Both implementations send `readonly=1` with every user query, even if the settings probe found mode 1 already locked. A profile locked to 0 or 2 is refused. Switch mode-2 logins to a dedicated mode-1 profile. A locked `max_execution_time` is omitted, and the profile is read again before each query until it allows the setting. Failed queries are never retried with weaker settings. Remove backup, restore, administration and unnecessary external-source privileges as well. See [ClickHouse query permissions](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries).
 
 The shared connector base also applies hard timeouts, giving the MCP server deterministic behaviour even if the database misbehaves.
 
@@ -56,19 +56,36 @@ Ambiguous uses alongside Unicode quote delimiters or ClickHouse-only
 whitespace can still require quoting the identifier as `"format"`.
 
 On PostgreSQL databases that do not use UTF-8, quote names that contain
-non-ASCII letters and keep them within 63 bytes. The server could otherwise
+non-ASCII letters and keep them within 63 bytes, counting 4 for each such
+letter. The server could otherwise
 read them differently from the guard.
 
-PostgreSQL also checks visible function and operator definitions in the query
-transaction. A visible `public.length(integer)` can cause `length('abc')` to be
+PostgreSQL also checks visible function, operator and type definitions in the
+query transaction. PostgreSQL can read `length(value)` as a cast to a type named
+`length`, so such a type refuses the call as well. If the login searches another
+schema before `pg_catalog`, a type or system view there must not hide a built-in
+one the query uses. A visible `public.length(integer)` can cause `length('abc')` to be
 refused. Use `pg_catalog.length(...)` or `OPERATOR(pg_catalog.<operator>)`
 for explicit calls. Restrict the login's `search_path` to trusted schemas for
 implicit comparisons and field references. PostgreSQL can interpret a field as
-a function of a row. The guard checks local aliases, named projections and
-the table's column metadata before treating a qualified name as a possible
-function call. If the source is unclear, for example after a wildcard projection,
-a conflicting routine may still cause a refusal. Give the projected column an
-explicit alias or use an unambiguous unqualified column in that case.
+a function of a row. The guard looks up aliases in the whole query, including
+outer queries, CTEs and `UNION`, and checks the table's column metadata before
+treating a qualified name as a possible function call. If the source is unclear,
+for example after a wildcard projection, and a visible function has the same
+name as the column, the query is refused. Give the column another name in a
+subquery and use that, or drop the alias if no other table there has a column
+of that name.
+
+An `allowed_functions` entry without a schema does not cover built-in functions.
+Write `pg_catalog.pg_ls_waldir` rather than `pg_ls_waldir`. Entries never allow
+the `alias.function` spelling; call the function as `function(alias)`.
+
+A PostgreSQL query may contain up to 10,000 operators and keywords; longer
+chains can crash the parser. Numbers, strings, `NULL` and booleans in lists do
+not count, but casts do.
+Databases with the `MULE_INTERNAL` encoding are not supported, because
+PostgreSQL cannot convert it to UTF-8.
+
 Review inherited and PUBLIC execution rights, security-definer
 routines, views, casts and types. Client checks cannot inspect their behavior.
 

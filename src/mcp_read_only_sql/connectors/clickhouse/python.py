@@ -376,7 +376,9 @@ class ClickHousePythonConnector(BaseConnector):
                 self.username,
                 {"readonly", "max_execution_time"} - set(settings),
             )
-        if server_key is not None:
+        # A locked timeout may be unlocked later, and leaving it out causes no
+        # error that would tell us.
+        if server_key is not None and "max_execution_time" in settings:
             self._decided_settings[server_key] = settings
         return client, settings
 

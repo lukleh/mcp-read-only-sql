@@ -175,6 +175,7 @@ class TestTransaction:
         assert len(connects) == 2
         assert connects[0]["options"] == "-c default_transaction_read_only=on"
         assert "options" not in connects[1]
+        assert connects[1]["client_encoding"] == "UTF8"
         assert connects[1]["user"] == postgres_config.username
         assert _executed(log)[0].startswith("SET TRANSACTION READ ONLY")
 

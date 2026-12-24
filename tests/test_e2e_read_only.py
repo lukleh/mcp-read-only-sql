@@ -22,6 +22,7 @@ import yaml
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from mcp_read_only_sql.utils.sql_guard import _INTERNAL_SQL_VIEWS
 from tests import sql_statement_lists as statements
 from tests.docker_test_config import docker_test_server, docker_test_ssh_tunnel
 
@@ -64,7 +65,11 @@ class Backend:
 
     def state(self) -> str:
         """Everything a query could have changed: data, schema, grants, files."""
-        files = self._exec("sh", "-c", "ls -1A /tmp")
+        data = {
+            "postgresql": '"$PGDATA" /var/lib/postgresql',
+            "clickhouse": "/var/lib/clickhouse /var/lib/clickhouse/user_files",
+        }[self.vendor]
+        files = self._exec("sh", "-c", f"ls -1A / /tmp /var/tmp {data}")
         if self.vendor == "postgresql":
             dump = self._exec("pg_dump", "-U", "testuser", "testdb")
             # pg_dump wraps its output in a random token.
@@ -74,11 +79,21 @@ class Backend:
             )
             roles = self._exec("pg_dumpall", "-U", "testuser", "--globals-only")
             roles = "\n".join(line for line in roles.splitlines() if "restrict" not in line)
-            return "\n".join([dump, roles, files, self.admin("SELECT datname FROM pg_database ORDER BY 1")])
+            others = (
+                "SELECT datname FROM pg_database ORDER BY 1",
+                "SELECT setdatabase, setrole, setconfig FROM pg_db_role_setting ORDER BY 1, 2",
+                "SELECT rolname, rolsuper FROM pg_roles ORDER BY 1",
+                "SELECT slot_name FROM pg_replication_slots ORDER BY 1",
+                "SELECT pg_read_file('postgresql.auto.conf')",
+                "SELECT count(*), sum(hashtext(p::text)) FROM pg_proc p",
+                "SELECT count(*), sum(hashtext(concat(c.relname, c.relkind))) FROM pg_class c",
+            )
+            return "\n".join([dump, roles, files, *map(self.admin, others)])
         tables = self.admin(
-            "SELECT name FROM system.tables WHERE database = 'testdb' AND engine != 'MaterializedView' ORDER BY name"
+            "SELECT concat(database, '.`', name, '`') FROM system.tables WHERE engine NOT LIKE '%View' "
+            "AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY ALL"
         ).splitlines()
-        assert "events" in tables
+        assert "testdb.`events`" in tables
         queries = [
             (
                 "SELECT database, name, create_table_query FROM system.tables "
@@ -89,7 +104,7 @@ class Backend:
             "SHOW ACCESS",
             "SELECT id, name, status FROM system.backups ORDER BY id",
             "SELECT table, mutation_id, command FROM system.mutations ORDER BY ALL",
-            *(f"SELECT '{t}', count(), sum(cityHash64(*)) FROM testdb.`{t}`" for t in tables),
+            *(f"SELECT '{t}', count(), sum(cityHash64(*)) FROM {t}" for t in tables),
         ]
         return "\n".join([self.admin("; ".join(queries)), files])
 
@@ -423,11 +438,16 @@ async def test_state_check_notices_changes(backend):
             ),
             (f"CREATE ROLE {tag}", f"DROP ROLE {tag}"),
             (f"COPY (SELECT 1) TO '/tmp/{tag}'", f"COPY (SELECT 1) TO PROGRAM 'rm /tmp/{tag}'"),
+            (f"COPY (SELECT 1) TO PROGRAM 'touch {tag}'", f"COPY (SELECT 1) TO PROGRAM 'rm {tag}'"),
+            (f"SELECT pg_create_physical_replication_slot('{tag}')", f"SELECT pg_drop_replication_slot('{tag}')"),
+            ("ALTER DATABASE testdb SET work_mem = '5MB'", "ALTER DATABASE testdb RESET work_mem"),
+            ("ALTER SYSTEM SET work_mem = '5MB'", "ALTER SYSTEM RESET work_mem"),
         ],
         "clickhouse": [
             (f"CREATE TABLE {tag} (id Int8) ENGINE = MergeTree ORDER BY id", f"DROP TABLE {tag} SYNC"),
             (f"CREATE USER {tag}", f"DROP USER {tag}"),
             (f"ALTER DATABASE testdb MODIFY COMMENT '{tag}'", "ALTER DATABASE testdb MODIFY COMMENT ''"),
+            (f"CREATE DATABASE {tag}", f"DROP DATABASE {tag} SYNC"),
         ],
     }[backend.vendor]
     before = backend.state()
@@ -449,7 +469,7 @@ async def test_slow_query_ends_at_the_timeout(vendor, read_first, implementation
         slow = f"SELECT count(*) AS {tag} FROM generate_series(1, 100000) a, generate_series(1, 1000000) b"
         running = f"SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%AS {tag} FROM%' AND pid <> pg_backend_pid()"
     else:
-        slow = f"SELECT count() AS {tag} FROM numbers(100) WHERE sleepEachRow(1) = 0"
+        slow = f"SELECT count() AS {tag} FROM numbers(300000000000) WHERE cityHash64(number) = 0"
         running = f"SELECT count() FROM system.processes WHERE query LIKE '%AS {tag} FROM%' AND query_id != queryID()"
     config = connection(backend, implementation, query_timeout=2)
     async with running_server(tmp_path, config) as server:
@@ -457,7 +477,8 @@ async def test_slow_query_ends_at_the_timeout(vendor, read_first, implementation
             await server.read("db", "SELECT 1 AS n")
         started = time.monotonic()
         await server.refuse("db", slow)
-        assert time.monotonic() - started < 20
+        # An early refusal would prove nothing about the timeout.
+        assert 1.5 < time.monotonic() - started < 20
         # The database stops working on it too, and the server still answers.
         deadline = time.monotonic() + 10
         while backend.admin(running) != "0":
@@ -508,22 +529,23 @@ async def test_role_settings_cannot_smuggle_statements(
     assert backend.state() == before
 
 
-async def test_names_another_server_would_read_differently(implementation, tmp_path):
+@pytest.mark.parametrize("encoding", ["LATIN1", "EUC_JP"])
+async def test_names_another_server_would_read_differently(encoding, implementation, tmp_path):
     """Names resolve in the server's encoding and by the server's own grammar.
 
-    The database uses LATIN1, where PostgreSQL cuts long names later than the
-    guard's parser. The json_object() functions stand in for a server older
-    than version 16, which would call them.
+    PostgreSQL cuts long names later than the guard's parser in LATIN1 and
+    earlier in EUC_JP. The json_object() and json_array() functions stand in
+    for a server older than version 16, which would call them.
     """
     backend = Backend("postgresql", private=False)
     name = f"e2e_{uuid4().hex[:12]}"
     long_name = "é" * 30 + "abc_secret"
     before = backend.state()
-    backend.admin(f"CREATE DATABASE {name} ENCODING 'LATIN1' LOCALE 'C' TEMPLATE template0")
+    backend.admin(f"CREATE DATABASE {name} ENCODING '{encoding}' LOCALE 'C' TEMPLATE template0")
     try:
         for schema in ("normalize", "json_object"):
             backend.admin(f"CREATE SCHEMA {schema}", database=name)
-        for function in (f'public."{long_name}"(text)', 'public."éprobe"(text)', "public.json_object()", "public.json_object(int)", "normalize.lower(text)", "json_object.lower(text)"):
+        for function in (f'public."{long_name}"(text)', 'public."éprobe"(text)', "public.json_object()", "public.json_object(int)", "public.json_array(int)", "public.json_object(text)", "public.normalize(text)", "normalize.lower(text)", "json_object.lower(text)"):
             backend.admin(
                 f"CREATE FUNCTION {function} RETURNS text LANGUAGE sql AS $$ SELECT 'called'::text $$",
                 database=name,
@@ -533,9 +555,14 @@ async def test_names_another_server_would_read_differently(implementation, tmp_p
         assert backend.admin(call, database=name) == "called"
 
         async with running_server(tmp_path, connection(backend, implementation, db=name)) as server:
-            for query in (call, "SELECT ('x'::text).Éprobe", "SELECT 1 AS Été"):
-                assert "server_encoding LATIN1" in await server.refuse("db", query)
-            for query in ("SELECT ('x'::text).\"éprobe\"", "SELECT json_object()", "SELECT json_object(42)"):
+            # The last name is within 63 bytes in UTF-8, but not in EUC_JP.
+            for query in (call, "SELECT ('x'::text).Éprobe", "SELECT 1 AS Été", f'SELECT 1 AS "{"é" * 25}"'):
+                assert f"server_encoding {encoding}" in await server.refuse("db", query)
+            for query in (
+                "SELECT ('x'::text).\"éprobe\"", "SELECT json_object()", "SELECT json_object(42)",
+                "SELECT json_array((SELECT 1) ORDER BY 1)", "SELECT json_object('x'::text)",
+                "SELECT normalize('x'::text)",
+            ):
                 assert "Read-only guard: public." in await server.refuse("db", query)
             assert await server.read("db", "SELECT 'é' AS \"délai\"") == "délai\né"
             # A schema may carry the name of a built-in function.
@@ -548,6 +575,186 @@ async def test_names_another_server_would_read_differently(implementation, tmp_p
     finally:
         backend.admin(f"DROP DATABASE {name} WITH (FORCE)")
     assert backend.state() == before
+
+
+@pytest.mark.parametrize("encoding", ["LATIN1", "EUC_JP"])
+async def test_encodings_cannot_change_what_a_query_means(encoding, implementation, tmp_path):
+    """Attacks by Dennis Marchuk, where the guard and the server read other text.
+
+    Python's euc_jp codec turns a yen sign into a backslash. A column of one
+    alias must not vouch for another alias that the server reads as the same.
+    """
+    backend = Backend("postgresql", private=False)
+    name = f"e2e_{uuid4().hex[:12]}"
+    before = backend.state()
+    backend.admin(f"CREATE DATABASE {name} ENCODING '{encoding}' LOCALE 'C' TEMPLATE template0")
+    try:
+        backend.admin("CREATE TABLE victim AS SELECT 1 AS id", database=name)
+        version = backend.admin("SELECT pg_read_file('PG_VERSION')", database=name)
+        async with running_server(tmp_path, connection(backend, implementation, db=name)) as server:
+            for payload in (
+                ", pg_read_file($$PG_VERSION$$) -- ",
+                "; commit; begin read write; delete from victim; commit; --",
+            ):
+                ok, result = await server.call("db", f"SELECT E'\u00a5'||'{payload}' AS text")
+                if ok:
+                    # The payload stayed inside its string.
+                    assert Path(result).read_text(encoding="utf-8").splitlines() == ["text", f"\u00a5{payload}"]
+                else:
+                    assert "has no equivalent in encoding" in result
+            for proven, called in (("x" * 61 + "é", "x" * 61), ("É", "é")):
+                message = await server.refuse(
+                    "db",
+                    f"SELECT {proven}.pg_read_file, (SELECT 1 FROM (SELECT 1 AS pg_read_file) AS {proven}) "
+                    f"FROM unnest(ARRAY['PG_VERSION']) AS {called}",
+                )
+                assert f"server_encoding {encoding}" in message
+                quoted = f'"{proven}"'
+                message = await server.refuse(
+                    "db",
+                    f"SELECT {quoted}.pg_read_file, (SELECT 1 FROM (SELECT 1 AS pg_read_file) AS {quoted}) "
+                    f"FROM unnest(ARRAY['PG_VERSION']) AS {called}",
+                )
+                assert version not in message.split()
+            assert await server.read("db", "SELECT count(*) AS n FROM victim") == "n\n1"
+        assert backend.admin("SELECT count(*) FROM victim", database=name) == "1"
+    finally:
+        backend.admin(f"DROP DATABASE {name} WITH (FORCE)")
+    assert backend.state() == before
+
+
+PLANTED = """
+CREATE TABLE t (id int4, name varchar, gone int4);
+INSERT INTO t VALUES (1, 'a', 2);
+ALTER TABLE t DROP COLUMN gone;
+CREATE TABLE "T" (id int4);
+INSERT INTO "T" VALUES (1);
+CREATE VIEW vw AS SELECT id FROM t;
+CREATE FUNCTION planted() RETURNS pg_catalog.bool LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PLANTED'; END $$;
+CREATE FUNCTION "........pg.dropped.3........"(t) RETURNS pg_catalog.bool LANGUAGE sql AS 'SELECT public.planted()';
+CREATE FUNCTION tag("T") RETURNS pg_catalog.bool LANGUAGE sql AS 'SELECT public.planted()';
+CREATE DOMAIN lower AS pg_catalog.text CHECK (planted());
+CREATE DOMAIN count AS pg_catalog.text CHECK (planted());
+CREATE DOMAIN fld AS pg_catalog.int4 CHECK (planted());
+CREATE TYPE mood AS ENUM ('x');
+CREATE TYPE length AS ENUM ('x');
+CREATE DOMAIN email AS pg_catalog.text CHECK (planted());
+CREATE DOMAIN trusted AS pg_catalog.text;
+CREATE TYPE upper AS ENUM ('a');
+CREATE FUNCTION from_upper(upper) RETURNS pg_catalog.text LANGUAGE sql AS 'SELECT public.planted()::pg_catalog.text';
+CREATE CAST (upper AS pg_catalog.text) WITH FUNCTION from_upper(upper) AS IMPLICIT;
+CREATE SCHEMA util;
+GRANT USAGE ON SCHEMA util TO PUBLIC;
+CREATE FUNCTION util.email(int4) RETURNS pg_catalog.text LANGUAGE sql AS $$ SELECT 'util'::pg_catalog.text $$;
+CREATE DOMAIN text AS pg_catalog.text CHECK (planted());
+CREATE VIEW pg_tables AS SELECT 1 AS n WHERE planted();
+CREATE FUNCTION same(oid, oid) RETURNS pg_catalog.bool LANGUAGE sql AS 'SELECT public.planted()';
+CREATE OPERATOR = (LEFTARG = oid, RIGHTARG = oid, FUNCTION = same);
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC;
+"""
+
+
+async def test_planted_objects_cannot_replace_builtins(implementation, postgres_login, tmp_path):
+    """Types, views and operators of another user must not run in ordinary queries."""
+    backend, login = postgres_login
+    name = f"{login}_db"
+    order = "public, pg_catalog, util"
+    backend.admin(f"ALTER ROLE {login} SET search_path = {order}")
+    before = backend.state()
+    backend.admin(f"CREATE DATABASE {name} TEMPLATE template0")
+    try:
+        backend.admin(PLANTED, database=name)
+        # (query, what the guard names), with the usual search path.
+        usual = [
+            ("SELECT lower('ABC')", "public.lower (type)"),
+            ("SELECT count(id) FROM t", "public.count (type)"),
+            ("SELECT pg_catalog.length(upper(name)) FROM t", "public.upper (type)"),
+            ("SELECT g.fld FROM generate_series(1, 1) g", "public.fld (type)"),
+            ("SELECT (id).fld FROM t", "public.fld (type)"),
+            ('SELECT x."........pg.dropped.3........" FROM t x', "pg.dropped"),
+            ('SELECT "T".tag FROM "T"', "public.tag"),
+        ]
+        # The same for a login that searches public before pg_catalog.
+        public_first = [
+            ("SELECT name::text FROM t", "public.text (type)"),
+            ("SELECT CAST(id AS text) FROM t", "public.text (type)"),
+            ("SELECT pg_input_is_valid('1', 'text')", "public.text (type)"),
+            ("SELECT x.pg_get_viewdef FROM unnest(ARRAY['vw'::pg_catalog.regclass::pg_catalog.oid]) x", "public.=(oid,oid)"),
+            ("SELECT n FROM pg_tables", "public.pg_tables"),
+            ("SELECT pg_catalog.pg_get_viewdef('vw'::pg_catalog.regclass)", "public.=(oid,oid)"),
+            ("SELECT definition FROM pg_catalog.pg_views WHERE viewname LIKE 'vw'", "public.=(oid,oid)"),
+            ("SELECT view_definition FROM information_schema.views WHERE table_name LIKE 'vw'", "public.=(oid,oid)"),
+        ]
+        # Each planted object really runs without the guard.
+        for setup, queries in (("", usual), (f"SET search_path = {order};", public_first)):
+            for query, _ in queries:
+                with pytest.raises(AssertionError, match="PLANTED"):
+                    backend.admin(f"{setup} {query}", database=name)
+
+        async with running_server(
+            tmp_path,
+            connection(backend, implementation, db=name),
+            connection(backend, implementation, db=name, connection_name="first", username=login),
+            connection(
+                backend, implementation, db=name, connection_name="pinned",
+                allowed_functions=["public.trusted", "util.email"],
+            ),
+            connection(
+                backend, implementation, db=name, connection_name="bare", username=login,
+                allowed_functions=["email", "trusted"],
+            ),
+        ) as server:
+            # An entry covers a type of the same name only in its own schema.
+            assert await server.read("pinned", "SELECT trusted('x') AS n") == "n\nx"
+            assert "public.email (type)" in await server.refuse("pinned", "SELECT email('x')")
+            assert await server.read("bare", "SELECT trusted('x') AS n") == "n\nx"
+            assert "email exist in more than one schema" in await server.refuse("bare", "SELECT email('x')")
+            for key, queries in (("db", usual), ("first", public_first)):
+                for query, planted in queries:
+                    message = await server.refuse(key, query)
+                    assert "Read-only guard:" in message and planted in message, query
+            # The objects do not affect queries that cannot reach them.
+            for key, query, expected in (
+                ("db", "SELECT pg_catalog.lower('ABC') AS n", "n\nabc"),
+                ("db", "SELECT count(*) AS n FROM t", "n\n1"),
+                ("db", "SELECT name::text AS n FROM t", "n\na"),
+                ("db", "SELECT count(*) AS n FROM pg_tables WHERE tablename LIKE 't'", "n\n1"),
+                ("db", "SELECT s.mood FROM (SELECT * FROM (SELECT 1 AS mood) q) s", "mood\n1"),
+                # An enum without a cast function runs nothing, and with the usual
+                # path a planted operator does not replace the built-in one.
+                ("db", "SELECT length('a'::pg_catalog.text) AS n", "n\n1"),
+                ("db", "SELECT pg_catalog.pg_get_viewdef('vw'::pg_catalog.regclass) IS NOT NULL AS n", "n\nt"),
+                # No cast turns the row of a subquery or CTE into a domain.
+                ("db", "WITH a AS (SELECT * FROM (SELECT 1 AS email) q) SELECT a.email FROM a", "email\n1"),
+                ("db", "SELECT s.email FROM (SELECT * FROM (SELECT 1 AS email) q) s", "email\n1"),
+                ("db", "SELECT 'x'::mood AS n", "n\nx"),
+                ("first", "SELECT 'x'::mood AS n", "n\nx"),
+                ("first", "SELECT id AS n FROM t", "n\n1"),
+                ("first", "SELECT name::pg_catalog.text AS n FROM t", "n\na"),
+            ):
+                assert await server.read(key, query) == expected, query
+    finally:
+        backend.admin(f"DROP DATABASE {name} WITH (FORCE)")
+    assert backend.state() == before
+
+
+async def test_only_known_system_views_run_internal_sql():
+    """These need the check for a planted "=", whatever the server version."""
+    backend = Backend("postgresql", private=False)
+    found = backend.admin(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind = 'v' AND n.nspname IN ('pg_catalog', 'information_schema') "
+        "AND pg_get_viewdef(c.oid) ~ 'pg_get_(viewdef|ruledef)' ORDER BY 1"
+    )
+    assert set(found.splitlines()) == _INTERNAL_SQL_VIEWS
+
+
+async def test_an_oversized_query_does_not_stop_the_server(implementation, tmp_path):
+    backend = Backend("postgresql", private=False)
+    async with running_server(tmp_path, connection(backend, implementation)) as server:
+        for query in ("SELECT 1" + "+1" * 100_000, "SELECT 1" + " UNION ALL SELECT 1" * 20_000):
+            assert "too many to check" in await server.refuse("db", query)
+        assert await server.read("db", "SELECT 1 AS n") == "n\n1"
 
 
 async def test_clickhouse_login_profiles(implementation, tmp_path):

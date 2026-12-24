@@ -1,6 +1,10 @@
 """Unit tests for the PostgreSQL AST read-only policy in ``sql_guard``."""
 
+import subprocess
+import sys
+
 import pytest
+from pglast import ast, parser, visitors
 
 from mcp_read_only_sql.utils.sql_guard import (
     PG_CATALOG_ALLOWED_FUNCTIONS,
@@ -456,6 +460,7 @@ def test_xml_export_functions_that_run_sql_are_refused(scope, kind, prefix):
     ("json_scalar(1)", "json_scalar"),
     ("json_serialize('{}')", "json_serialize"),
     ("json_array(1)", "json_array"),
+    ("json_array((SELECT 1) ORDER BY 1)", "json_array"),
     ("json_object()", "json_object"),
     ("json_object(42)", "json_object"),
     ("JSON_OBJECT /* c */ (42)", "json_object"),
@@ -496,6 +501,7 @@ def test_sql_json_syntax_is_checked_for_older_servers(expression, name):
         "WITH c AS (SELECT 1 AS other) SELECT c.danger FROM c",
         "WITH c(renamed) AS (SELECT 1 AS danger) SELECT c.danger FROM c",
         "SELECT u.danger FROM a JOIN b USING (id) AS u",
+        "SELECT (WITH w AS (SELECT a.danger AS x) SELECT w.x FROM w, (SELECT 1 AS danger) a) FROM t AS a(y)",
     ],
 )
 def test_shadow_query_checks_field_notation(query):
@@ -511,6 +517,10 @@ def test_shadow_query_checks_field_notation(query):
         "SELECT danger FROM t",
         "SELECT s.danger FROM (SELECT 1 AS danger) AS s",
         "WITH c(danger) AS (SELECT 1) SELECT x.danger FROM c AS x(danger)",
+        "SELECT s.danger FROM (SELECT 1 AS danger UNION ALL SELECT 2) AS s",
+        "WITH c AS (SELECT 1 AS danger), d AS (SELECT c.danger FROM c) SELECT d.danger FROM d",
+        "SELECT e.danger FROM pg_catalog.unnest(ARRAY['x']) AS e(danger)",
+        "SELECT (SELECT s.danger) FROM (SELECT 1 AS danger) AS s",
     ],
 )
 def test_shadow_query_skips_certain_columns(query):
@@ -529,12 +539,12 @@ def test_shadow_guard_block_tag_is_absent_from_the_names_it_checks():
 @pytest.mark.security
 @pytest.mark.parametrize("call", ["json_object('{a,1}'::text[])", "normalize('a')"])
 def test_written_catalog_prefix_needs_no_shadow_check(call):
-    assert postgresql_shadow_query(f"SELECT pg_catalog.{call}") is None
+    sql = postgresql_shadow_query(f"SELECT pg_catalog.{call}")
+    assert sql is None or f"'{call.split('(')[0]}'" not in sql
 
 
-@pytest.mark.parametrize("call", ["JSON_OBJECT('k': 1)", "JSON_ARRAY(SELECT 1)"])
-def test_syntax_older_servers_reject_needs_no_shadow_check(call):
-    assert postgresql_shadow_query(f"SELECT {call}") is None
+def test_syntax_older_servers_reject_needs_no_shadow_check():
+    assert postgresql_shadow_query("SELECT JSON_OBJECT('k': 1)") is None
 
 
 @pytest.mark.security
@@ -573,6 +583,8 @@ def test_field_check_skips_routines_sql_cannot_reach_through_a_field():
     'U&"' + r"\00e9" * 32 + '"',
     'u&"' + r"\00e9" * 32 + '"',
     '"' + "\u00e9" * 32 + '"',
+    # 25 characters are 50 bytes in UTF-8, 75 in EUC_JP and 100 in EUC_TW.
+    '"' + "\u00e9" * 25 + '"',
 ])
 def test_names_other_server_encodings_can_change_are_checked(name):
     """PostgreSQL lowercases and cuts names in the server's encoding."""
@@ -584,8 +596,159 @@ def test_names_other_server_encodings_can_change_are_checked(name):
     'SELECT 1 AS "příjem"',
     "SELECT 'žluťoučký' AS name -- příjem",
     "SELECT 1 AS " + "a" * 80,
-    'SELECT 1 AS "a' + "\u00e9" * 31 + '"',
+    'SELECT 1 AS "abc' + "\u00e9" * 15 + '"',
     r'SELECT 1 AS U&"p\0159\00edjem"',
 ])
 def test_names_every_server_encoding_reads_alike_need_no_check(query):
     assert postgresql_shadow_query(query) is None
+
+
+@pytest.mark.security
+def test_shadow_query_quotes_table_names():
+    """The table name is data for to_regclass, whatever it contains."""
+    sql = postgresql_shadow_query('SELECT x.danger FROM "My""s"."t\'s" AS x')
+    assert sql and """to_regclass('"My""s"."t''s"'), ARRAY['danger']""" in sql
+
+
+class _Unqualified(visitors.Visitor):
+    """Collect names in the guard's own SQL that search_path would resolve."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def _check(self, names):
+        if names and names[0].sval != "pg_catalog":
+            self.found.append(".".join(str(name.sval) for name in names))
+
+    def visit_FuncCall(self, ancestors, node):
+        self._check(node.funcname)
+
+    def visit_A_Expr(self, ancestors, node):
+        self._check(node.name)
+
+    def visit_TypeName(self, ancestors, node):
+        self._check(node.names)
+
+    def visit_RangeVar(self, ancestors, node):
+        if node.schemaname != "pg_catalog":
+            self.found.append(node.relname)
+
+    def visit_SubLink(self, ancestors, node):
+        if node.testexpr is not None:
+            self._check(node.operName or [ast.String("=")])
+
+    def visit_CaseExpr(self, ancestors, node):
+        if node.arg is not None:
+            self.found.append("CASE =")
+
+    def visit_JoinExpr(self, ancestors, node):
+        if node.usingClause or node.isNatural:
+            self.found.append("JOIN =")
+
+
+@pytest.mark.security
+def test_the_check_itself_uses_no_name_that_search_path_resolves():
+    """A planted operator or function must not be able to blind the check."""
+    query = (
+        "SELECT t.a, (t).b, public.t.c, lower(t.d), review_label(t), pinned(1), 'x'::text, "
+        "pg_get_viewdef(1), 1 @@@ 2, json_array(1) AS \u00e9 FROM t "
+        "TABLESAMPLE SYSTEM (1), pg_tables, (SELECT * FROM t) s WHERE s.e = 1"
+    )
+    sql = postgresql_shadow_query(query, ["review_label", "public.pinned"])
+    assert sql and sql.count("UNION ALL SELECT pg_catalog.translate") == 10
+    unqualified = _Unqualified()
+    unqualified(parser.parse_sql(sql)[0].stmt)
+    assert unqualified.found == []
+    block = postgresql_shadow_guard_block("SELECT 'x' AS shadow")
+    unqualified(parser.parse_sql(block[block.index("SELECT") : block.index("IF shadows")].replace("INTO shadows ", ""))[0].stmt)
+    assert unqualified.found == []
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("query", "name", "checked"), [
+    ("SELECT lower('A')", "lower", True),
+    ("SELECT pg_catalog.lower('A')", "lower", False),
+    ("SELECT count(*) FROM t", "count", False),
+    ("SELECT rank() OVER ()", "rank", False),
+    ("SELECT left('abc', 1)", "left", False),
+    ("SELECT json_scalar(1)", "json_scalar", True),
+    ("SELECT (t).danger FROM t", "danger", True),
+])
+def test_calls_that_can_be_casts_are_checked_against_types(query, name, checked):
+    """PostgreSQL reads name(value) as a cast when a visible type has that name."""
+    sql = postgresql_shadow_query(query) or ""
+    types = [part for part in sql.split("UNION ALL") if "pg_catalog.pg_type t " in part]
+    assert bool(types) is checked
+    assert (f"'{name}'" in sql) or not checked
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("query", "hidden"), [
+    ("SELECT name::text FROM t", "ARRAY['text']"),
+    ("SELECT CAST(1 AS bigint)", None),
+    ("SELECT 'x'::pg_catalog.text", None),
+    ("SELECT r.a FROM pg_catalog.json_to_record('{}') AS r(a uuid)", "ARRAY['uuid']"),
+    ("SELECT name::json FROM t", "ARRAY['json']"),
+    ("SELECT 'ž', json '1'", "ARRAY['json']"),
+    ("SELECT name::pg_catalog.json FROM t", None),
+    ("SELECT pg_catalog.pg_input_is_valid('1', 'text')", "WHERE n.nspname"),
+    ("SELECT (t.id).pg_get_viewdef FROM t", "'='"),
+    ("SELECT s.pg_get_viewdef FROM (SELECT * FROM t) s", "'='"),
+    ("SELECT 1 FROM pg_tables", "ARRAY['pg_tables']"),
+    ("SELECT 1 FROM pg_catalog.pg_tables", None),
+    ("SELECT 1 FROM pg_catalog.pg_views", "'='"),
+    ("SELECT 1 FROM information_schema.views", "'='"),
+    ("SELECT pg_catalog.pg_get_ruledef(1)", "'='"),
+])
+def test_built_in_names_that_another_schema_could_hide_are_checked(query, hidden):
+    sql = postgresql_shadow_query(query)
+    if hidden is None:
+        assert sql is None
+    else:
+        assert sql and hidden in sql and "hide what this query needs" in sql
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("query", [
+    "SELECT 1" + "+1" * 200_000,
+    "SELECT 1" + "::int" * 200_000,
+    "SELECT 1" + " UNION ALL SELECT 1" * 50_000,
+    "SELECT 1 FROM t" + " CROSS JOIN t" * 100_000,
+    "SELECT a" + " AT LOCAL" * 50_000,
+], ids=["operators", "casts", "unions", "joins", "at-local"])
+def test_chains_that_would_crash_the_parser_are_refused(query):
+    """In another process, because without the limit it dies of a signal."""
+    code = (
+        "import sys\n"
+        "from mcp_read_only_sql.utils import sql_guard as guard\n"
+        "query = sys.stdin.read()\n"
+        "for name in ('sanitize_postgresql_read_only_sql', 'postgresql_shadow_query', 'postgresql_statement_is_select'):\n"
+        "    try: getattr(guard, name)(query)\n"
+        "    except guard.ReadOnlyQueryError as error: print(error)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], input=query, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    assert done.stdout.count("too many to check") == 3
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT 1 WHERE 1 IN (1" + ", 1" * 50_000 + ")",
+    "VALUES (1, 'a')" + ", (2, 'b')" * 20_000,
+    "SELECT 1 WHERE 1 IN (-1" + ", -2" * 20_000 + ")",
+    "VALUES (NULL, true, -1)" + ", (NULL, false, -1)" * 10_000,
+    "SELECT " + ", ".join(f"t.column_{n}" for n in range(1_600)) + " FROM t",
+    "SELECT 1" + "+1" * 2_000,
+], ids=["in-list", "rows", "negative-numbers", "null-rows", "columns", "short-chain"])
+def test_long_lists_are_accepted(query):
+    assert sanitize_postgresql_read_only_sql(query) == query
+
+
+@pytest.mark.security
+def test_the_check_stays_small_for_wide_queries():
+    """The psql connector passes it as one argument, which Linux limits to 128 KiB."""
+    query = "SELECT " + ", ".join(f"t.column_number_{n:05}" for n in range(1_600)) + " FROM t"
+    sql = postgresql_shadow_query(query)
+    assert sql and len(sql) < 1.5 * len(query)

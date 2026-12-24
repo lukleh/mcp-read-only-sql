@@ -175,7 +175,7 @@ _AFTER_SETTINGS_COLUMN = frozenset({
     "ORDER", "GROUP", "HAVING", "QUALIFY", "WINDOW", "WHERE", "PREWHERE", "SAMPLE", "FINAL",
     "UNION", "EXCEPT", "INTERSECT", "ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
     "CROSS", "ANY", "ALL", "ASOF", "SEMI", "ANTI", "GLOBAL", "ARRAY", "PASTE", "DIV", "MOD",
-    "COLLATE", "WITH", "FORMAT", "INTO", "SETTINGS",
+    "COLLATE", "WITH", "FORMAT", "INTO", "SETTINGS", "ROWS", "RANGE",
 })
 
 
@@ -190,6 +190,9 @@ def _starts_settings_clause(tokens: list[_Token], i: int) -> bool:
     # A name before the dot qualifies a column. A number such as "1." does not.
     if i >= 2 and tokens[i - 1].value == "." and not tokens[i - 2].value[:1].isdigit():
         return False
+    if after.value in {"FINAL", "LIMIT", "OFFSET"} and tokens[i + 2:i + 3] and tokens[i + 2].value == ",":
+        # The clause may switch on several settings by name alone.
+        return True
     if after.kind == "word" and after.value in _AFTER_SETTINGS_COLUMN:
         # A setting may share its name with a keyword, and the clause may list
         # bare names first: "SETTINGS final, readonly = 0".

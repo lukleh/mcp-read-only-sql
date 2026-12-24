@@ -21,14 +21,13 @@ This test suite is organized by functionality to clearly test the core security 
 - **test_e2e_read_only.py** - The main proof for guard changes: the real server process over MCP against the live databases, both implementations, direct and over SSH, with full state comparison. Add new bypasses here first and keep unit tests for parser edge cases
 
 ### Layer 1: Client-side statement policy
+- **test_security_readonly.py** - Both implementations refuse INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE and more before connecting. Also checks the read-only flags they send
 - **test_sql_guard_postgresql.py** - The PostgreSQL parse-tree allow-list: accepted shapes, refused statements and functions, `allowed_functions`
 - **test_clickhouse_sql.py** - Native read commands, quoting, statement boundaries and output control
 - **test_guard_paths.py** - Real CLI and Python reads, MCP file cleanup, before/after data and schema checks, computed fields and ClickHouse request settings
 
 ### Layer 2: Database-level read-only
-- **test_security_readonly.py** - Read-only sessions for both implementations, with mocked clients
-  - Blocks INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE
-- **test_security_readonly_integration.py** - The same against the Docker databases, including with the client-side guard bypassed
+- **test_security_readonly_integration.py** - Refusals by the Docker databases themselves, with the client-side guard bypassed, plus the guard's live checks
 
 ### Layer 3: Timeouts
 - **test_limits.py** - Tests timeout enforcement and hard timeout behavior

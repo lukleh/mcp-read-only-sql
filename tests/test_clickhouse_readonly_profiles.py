@@ -233,23 +233,30 @@ class TestCLIProbe:
         assert "--ask-password" in query
 
     @pytest.mark.anyio
-    async def test_locked_setting_is_not_sent_and_the_answer_is_remembered(
-        self, clickhouse_config, monkeypatch
+    @pytest.mark.parametrize("locked", [TIMEOUT_LOCKED_PROFILE, READONLY1_PROFILE])
+    async def test_locked_timeout_is_not_sent_until_the_profile_allows_it(
+        self, clickhouse_config, monkeypatch, locked
     ):
         commands = _fake_clickhouse_client(
             monkeypatch,
-            [_probe(TIMEOUT_LOCKED_PROFILE), _ok("col\n", "1\n"), _ok("col\n", "2\n")],
+            [
+                _probe(locked), _ok("col\n", "1\n"),
+                _probe(NORMAL_PROFILE), _ok("col\n", "2\n"), _ok("col\n", "3\n"),
+            ],
         )
         connector = ClickHouseCLIConnector(clickhouse_config)
 
         assert await connector.execute_query("SELECT 1 + 1") == "col\n1"
         assert await connector.execute_query("SELECT 2 + 2") == "col\n2"
+        assert await connector.execute_query("SELECT 3 + 3") == "col\n3"
 
         assert [_query_of(cmd) for cmd in commands] == [
-            PROBE_QUERY, "SELECT 1 + 1", "SELECT 2 + 2"
-        ], "the second statement must not read system.settings again"
-        for cmd in commands[1:]:
-            assert "--readonly" in cmd and "--max_execution_time" not in cmd
+            PROBE_QUERY, "SELECT 1 + 1", PROBE_QUERY, "SELECT 2 + 2", "SELECT 3 + 3"
+        ], "only a complete answer is remembered"
+        first, *later = [cmd for cmd in commands if _query_of(cmd) != PROBE_QUERY]
+        assert "--readonly" in first and "--max_execution_time" not in first
+        for cmd in later:
+            assert "--readonly" in cmd and "--max_execution_time" in cmd
 
     @pytest.mark.anyio
     async def test_readonly1_profile_sends_readonly(
@@ -287,13 +294,14 @@ class TestCLIProbe:
     @pytest.mark.anyio
     async def test_locked_profile_never_omits_readonly(self, clickhouse_config, monkeypatch):
         commands = _fake_clickhouse_client(
-            monkeypatch, [_probe(READONLY1_PROFILE), _ok("1"), _ok("2")]
+            monkeypatch,
+            [_probe(READONLY1_PROFILE), _ok("1"), _probe(READONLY1_PROFILE), _ok("2")],
         )
         connector = ClickHouseCLIConnector(clickhouse_config)
         await connector.execute_query("SELECT 1")
         await connector.execute_query("SELECT 2")
-        assert len(commands) == 3
-        for cmd in commands[1:]:
+        assert len(commands) == 4
+        for cmd in commands[1::2]:
             assert cmd[cmd.index("--readonly") + 1] == "1"
 
     @pytest.mark.anyio
@@ -528,21 +536,22 @@ class TestPythonProbe:
         assert captured["closed"] == 1
 
     @pytest.mark.anyio
-    async def test_locked_setting_is_not_sent_and_the_answer_is_remembered(
-        self, clickhouse_config, monkeypatch
+    @pytest.mark.parametrize("locked", [TIMEOUT_LOCKED_PROFILE, READONLY1_PROFILE])
+    async def test_locked_timeout_is_not_sent_until_the_profile_allows_it(
+        self, clickhouse_config, monkeypatch, locked
     ):
         captured = {}
-        _fake_get_client(monkeypatch, captured, [TIMEOUT_LOCKED_PROFILE, NORMAL_PROFILE])
+        _fake_get_client(monkeypatch, captured, [locked, NORMAL_PROFILE, locked])
         connector = ClickHousePythonConnector(clickhouse_config)
 
         await connector.execute_query("SELECT 1")
         await connector.execute_query("SELECT 2")
+        await connector.execute_query("SELECT 3")
 
-        # The second client would report a normal profile, but with readonly
-        # sent under the first answer the settings are not read again.
+        # Only the complete second answer is remembered.
+        full = {"readonly": 1, "max_execution_time": connector.query_timeout}
         assert captured["queries"] == [
-            ("SELECT 1", {"readonly": 1}),
-            ("SELECT 2", {"readonly": 1}),
+            ("SELECT 1", {"readonly": 1}), ("SELECT 2", full), ("SELECT 3", full),
         ]
 
     @pytest.mark.anyio

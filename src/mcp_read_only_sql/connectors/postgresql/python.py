@@ -13,7 +13,6 @@ from psycopg2 import extensions as psycopg_extensions
 from ...errors import ConnectorError
 from ...utils.sql_guard import (
     SHADOW_GUARD_PREFIX,
-    SHADOW_GUARD_SUFFIX,
     ReadOnlyQueryError,
     postgresql_shadow_query,
     postgresql_statement_is_select,
@@ -279,7 +278,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         shadows = [row[0] for row in cursor.fetchall()]
         if shadows:
             raise ReadOnlyQueryError(
-                f"{SHADOW_GUARD_PREFIX} {', '.join(shadows)} {SHADOW_GUARD_SUFFIX}"
+                f"{SHADOW_GUARD_PREFIX} {'; '.join(shadows)}"
             )
 
     @staticmethod

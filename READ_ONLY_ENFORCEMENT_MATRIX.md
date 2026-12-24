@@ -47,8 +47,9 @@ extensions affect the remaining behavior.
 **What the read-only transaction alone does not stop.** For a role with the
 matching privilege (a superuser has all of them), `COPY ... TO PROGRAM`,
 `COPY ... TO '/path'`, `lo_export()`, `pg_read_file()`, `pg_terminate_backend()`,
-`pg_reload_conf()`, `set_config()`, replication-slot functions and `DO` blocks
-all succeed inside `SET TRANSACTION READ ONLY`. The AST guard refuses each of
+`pg_reload_conf()`, `set_config()`, replication-slot functions, `DO` blocks,
+`LOCK TABLE`, `ANALYZE`, `REINDEX`, `CLUSTER`, `CHECKPOINT`, `NOTIFY`, `LOAD`,
+`DISCARD PLANS` and a first `SET TRANSACTION READ WRITE` all succeed inside `SET TRANSACTION READ ONLY`. The AST guard refuses each of
 them before execution (`tests/test_sql_guard_postgresql.py`). The guard is a
 filter, not a privilege boundary: it cannot see inside views, user-defined
 types or casts that already exist in the database, and it does not reduce what
@@ -66,8 +67,8 @@ read.
 
 | Statements | CLI enforcement | Python enforcement | Tests |
 |------------|-----------------|--------------------|-------|
-| `BEGIN`, `START TRANSACTION`, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS AS TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | Sanitizer rejects transaction-control keywords; even if it reached `psql`, wrapper with `--single-transaction` keeps session read-only | Driver-created session already in autocommit read-only mode; attempts to switch raise SQLSTATE 25001/25006 | Covered by `test_postgresql_cli_blocks_transaction_control` and `test_postgresql_python_blocks_write_statements` |
-| `LOCK TABLE`, `UNLOCK` (via `LOCK TABLE ...`) | Read-only transaction prevents locks that imply write access | Same | Covered by `test_postgresql_cli_blocks_lock_statements` and `test_postgresql_python_blocks_write_statements` |
+| `BEGIN`, `START TRANSACTION`, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS AS TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | AST guard refuses by statement class before execution. The read-only transaction is no second layer here: `SET TRANSACTION READ WRITE` succeeds until the first query has run | Same | Covered by `test_postgresql_cli_blocks_transaction_control` and `test_postgresql_python_blocks_write_statements` |
+| `LOCK TABLE`, `UNLOCK` (via `LOCK TABLE ...`) | AST guard refuses by statement class. A read-only transaction does **not** block `LOCK TABLE` | Same | Covered by `test_postgresql_cli_blocks_lock_statements` and `test_postgresql_python_blocks_write_statements` |
 
 ### Data Definition Language (DDL)
 
@@ -82,7 +83,7 @@ read.
 
 | Statements | CLI enforcement | Python enforcement | Tests |
 |------------|-----------------|--------------------|-------|
-| `ANALYZE`, `VACUUM`, `VACUUM FULL`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `CHECKPOINT`, `DISCARD`, `LOAD`, `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `GRANT ... WITH ADMIN OPTION`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA`, `NOTIFY` (writes to WAL) | Read-only transaction / `default_transaction_read_only=on` rejects maintenance that writes catalog or data; configuration-changing `SET` commands restricted by read-only transaction (only safe `SET` allowed) | Same | Covered by `test_postgresql_cli_blocks_maintenance_statements` and `test_postgresql_python_blocks_write_statements` |
+| `ANALYZE`, `VACUUM`, `VACUUM FULL`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `CHECKPOINT`, `DISCARD`, `LOAD`, `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `GRANT ... WITH ADMIN OPTION`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA`, `NOTIFY` (writes to WAL) | AST guard refuses by statement class. The read-only transaction is a second layer only for `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA` and `REFRESH MATERIALIZED VIEW`; it does **not** block `ANALYZE`, `REINDEX`, `CLUSTER`, `CHECKPOINT`, `LOAD`, `DISCARD PLANS` or `NOTIFY` | Same | Covered by `test_postgresql_cli_blocks_maintenance_statements` and `test_postgresql_python_blocks_write_statements` |
 | `DO`, `CALL`, `EXECUTE`, `PREPARE`, `DECLARE`/`FETCH`, `LISTEN`, `LOAD`, `SET`, `RESET` | AST guard refuses by statement class; `DO` in particular can run `COPY ... TO PROGRAM` inside a read-only transaction and is never sent | Same | Covered by `test_sql_guard_postgresql.py` and `test_postgresql_cli_blocks_procedural_statements` |
 
 ### Function Calls Inside SELECT
@@ -120,18 +121,40 @@ trusts all overloads within that scope. Field notation is checked separately
 for visible one-argument functions, including default and variadic arguments.
 Use explicit calls for trusted custom routines.
 
-The guard recognizes column alias lists and named outputs of derived tables
-and local CTEs. For table and view references it checks `pg_attribute` for
+The guard recognizes column alias lists and named outputs of derived tables,
+CTEs and set operations. It looks for the alias from the inside out, as
+PostgreSQL does, and requires every item the alias could mean to have the
+column. For table and view references it checks `pg_attribute` for
 a matching live column on the resolved relation. Proof applies only to that
 reference. An unresolved reference elsewhere still requires the function
-check. Wildcards, ambiguous scopes, recursive CTEs and parenthesized composite
-expressions may still receive a conservative refusal. The checks run in the
+check. Wildcards, partial column alias lists, functions without a column list
+and parenthesized composite expressions may still receive a conservative refusal. The checks run in the
 query transaction and assume trusted schemas and stable definitions.
 
 The guard reads names as UTF-8. On a database with another `server_encoding`,
 PostgreSQL can lowercase unquoted non-ASCII letters and cuts long names at a
-different character. There the guard refuses unquoted non-ASCII names and
-non-ASCII names longer than 63 bytes in UTF-8. Quoted shorter names work.
+different character. There the guard refuses unquoted non-ASCII names, and
+quoted ones that could exceed 63 bytes when each non-ASCII character takes 4.
+Quoted shorter names work.
+
+PostgreSQL reads `name(value)`, and a field that is not a column, as a cast when
+a visible type has that name. The check therefore covers types outside
+`pg_catalog` as well as functions. Row types cannot be reached this way, enums
+only matter when they have a cast with a function, and fields of a subquery or
+CTE cannot be casts.
+
+When the login searches another schema before `pg_catalog`, objects there can
+hide built-in ones. The guard checks the type names and `pg_*` relations a query
+uses without a schema, and all types for `pg_input_is_valid()` and
+`pg_input_error_info()`, which take a type name as text. `pg_get_viewdef()` and `pg_get_ruledef()`, also behind
+`pg_views`, `pg_rules`, `pg_matviews` and `information_schema.views`, run
+internal SQL with an unqualified `=`, so a visible replacement of a built-in `=`
+refuses them. PostgreSQL 13 and older also resolve names inside some built-in SQL
+functions this way, which the guard does not check.
+
+The PostgreSQL parser crashes on chains of about 17,000 links, such as `1+1+1`
+or `UNION`. Queries with more than 10,000 operators and keywords are refused
+before parsing.
 
 Unqualified `TABLESAMPLE` methods are checked for a visible non-catalog
 handler with the exact `internal` argument. A same-named scalar overload

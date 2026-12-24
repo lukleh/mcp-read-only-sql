@@ -213,7 +213,10 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                 settings = self._decided_settings.get(server_key)
                 if settings is None:
                     settings = await self._decide_settings(read_probe)
-                    self._decided_settings[server_key] = settings
+                    # A locked timeout may be unlocked later, and leaving
+                    # it out causes no error that would tell us.
+                    if "max_execution_time" in settings:
+                        self._decided_settings[server_key] = settings
                 cmd = build_command(sanitized_query, settings)
 
                 async def run_statement(emit_line: Callable[[str], object]) -> None:
