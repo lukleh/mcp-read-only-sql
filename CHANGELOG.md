@@ -7,6 +7,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
 ### Fixed
 
 - ClickHouse accepts more uses of `format` as a column, alias or function
