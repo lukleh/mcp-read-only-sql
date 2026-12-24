@@ -1,12 +1,12 @@
 """ClickHouse lexical boundaries for client-controlled output.
 
-The database enforces read-only SQL. This lexer only distinguishes tokens
-from quoted data and comments, so client output clauses cannot change the
-managed TSV contract. It does not attempt to classify SQL statement shapes.
+Check statement families before connection, independently of server readonly.
+Tokenize native literals and comments without rewriting the submitted SQL.
 """
 
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 import sqlglot
 from sqlglot import exp
@@ -25,6 +25,7 @@ class _Token:
     kind: str
     value: str
     end: int
+    encoded_prefix: int | None = None
 
 
 def _tokens(query: str) -> tuple[list[_Token], bool]:
@@ -39,7 +40,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                 parser_compatible = False
             i += 1
         elif query.startswith(("--", "//", "#!", "# "), i):
-            while i < len(query) and query[i] not in "\r\n":
+            # A carriage return does not end a ClickHouse line comment.
+            while i < len(query) and query[i] != "\n":
                 i += 1
         elif query.startswith("/*", i):
             depth = 1
@@ -61,8 +63,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             encoded = _ENCODED_STRING.match(query, i)
             if encoded is None:
                 raise ReadOnlyQueryError("Invalid ClickHouse encoded string literal")
+            tokens.append(_Token("string", "", encoded.end(), encoded_prefix=i))
             i = encoded.end()
-            tokens.append(_Token("string", "", i))
         elif ch in "‘“":
             parser_compatible = False
             # ClickHouse's Unicode quotes do not have escape sequences.
@@ -110,10 +112,127 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
     return tokens, parser_compatible
 
 
+# ClickHouse permits keywords as identifiers. Only classify the command
+# position, including the target of EXPLAIN and the outer query after WITH.
+_READ_COMMANDS = {"SELECT", "FROM", "SHOW", "DESCRIBE", "DESC", "EXISTS", "VALUES"}
+_EXPLAIN_MODES = {
+    "AST", "SYNTAX", "QUERY", "TREE", "PLAN", "PIPELINE", "ESTIMATE",
+    "OPTIMIZATIONS", "ANALYZE", "WHATIF", "SUBSTRAIT",
+}
+
+
+def _require_read_statement(tokens: list[_Token]) -> None:
+    words = [token.value for token in tokens]
+    i = 0
+    while i < len(words):
+        command = words[i]
+        if command in _READ_COMMANDS:
+            return
+        if command == "(":
+            i += 1
+            continue
+        if command == "EXPLAIN":
+            i += 1
+            if words[i:i + 2] in (["TABLE", "OVERRIDE"], ["CURRENT", "TRANSACTION"]):
+                return
+            while i < len(words):
+                # EXPLAIN options are name=value pairs before the query.
+                if i + 2 < len(words) and words[i + 1] == "=":
+                    i += 3
+                    if i < len(words) and words[i] == ",":
+                        i += 1
+                elif words[i] in _EXPLAIN_MODES:
+                    i += 1
+                else:
+                    break
+            continue
+        if command == "WITH":
+            depth = 0
+            has_query = False
+            for j in range(i + 1, len(words)):
+                word = words[j]
+                if word in ("(", "[", "{"):
+                    depth += 1
+                elif word in (")", "]", "}"):
+                    depth -= 1
+                elif depth == 0:
+                    if word == "INSERT" and words[j + 1:j + 2] == ["INTO"]:
+                        has_query = False
+                        break
+                    if word in ("SELECT", "FROM"):
+                        has_query = True
+            if has_query:
+                return
+            break
+        break
+    raise ReadOnlyQueryError("Unknown or prohibited ClickHouse command. Only read-only queries are allowed")
+
+
+_PARALLEL_WITH_MODIFIERS = {"TOTALS", "ROLLUP", "CUBE", "FILL", "TIES"}
+_AFTER_SETTINGS_COLUMN = frozenset({
+    "SELECT", "FROM", "AS", "ASC", "DESC", "NULLS", "IS", "IN", "NOT", "AND", "OR", "LIKE",
+    "ILIKE", "REGEXP", "BETWEEN", "THEN", "WHEN", "ELSE", "END", "LIMIT", "OFFSET", "FETCH",
+    "ORDER", "GROUP", "HAVING", "QUALIFY", "WINDOW", "WHERE", "PREWHERE", "SAMPLE", "FINAL",
+    "UNION", "EXCEPT", "INTERSECT", "ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
+    "CROSS", "ANY", "ALL", "ASOF", "SEMI", "ANTI", "GLOBAL", "ARRAY", "PASTE", "DIV", "MOD",
+    "COLLATE", "WITH", "FORMAT", "INTO", "SETTINGS", "ROWS", "RANGE",
+})
+
+
+def _starts_settings_clause(tokens: list[_Token], i: int) -> bool:
+    """Tell a SETTINGS clause at ``i`` from a column, table or SHOW SETTINGS."""
+    end = _Token("symbol", "", 0)
+    after = [*tokens[i + 1:i + 2], end][0]
+    if tokens[0].value == "SHOW" and (
+        i == 1 or i == 2 and tokens[1].value in {"CHANGED", "CREATE"}
+    ):
+        return False
+    # A name before the dot qualifies a column. A number such as "1." does not.
+    if i >= 2 and tokens[i - 1].value == "." and not tokens[i - 2].value[:1].isdigit():
+        return False
+    if after.value in {"FINAL", "LIMIT", "OFFSET"} and tokens[i + 2:i + 3] and tokens[i + 2].value == ",":
+        # The clause may switch on several settings by name alone.
+        return True
+    if after.kind == "word" and after.value in _AFTER_SETTINGS_COLUMN:
+        # A setting may share its name with a keyword, and the clause may list
+        # bare names first: "SETTINGS final, readonly = 0".
+        rest = tokens[i + 2:]
+        while len(rest) > 1 and rest[0].value in {",", "."} and rest[1].kind in {"word", "identifier"}:
+            rest = rest[2:]
+        return bool(rest) and rest[0].value == "="
+    return after.kind in {"word", "identifier"}
+
+
+def _refuse_nested_commands(tokens: list[_Token]) -> None:
+    """Refuse a second PARALLEL WITH statement and query-level SETTINGS.
+
+    The server may run the second statement even when it reports an error.
+    Older servers let SETTINGS in a subquery turn readonly off.
+    """
+    for i, token in enumerate(tokens):
+        after, then = [*(t.value for t in tokens[i + 1:i + 3]), "", ""][:2]
+        if token.value == "PARALLEL" and after == "WITH" and then not in _PARALLEL_WITH_MODIFIERS:
+            raise ReadOnlyQueryError("ClickHouse PARALLEL WITH is not allowed in read-only mode")
+        if token.value == "SETTINGS" and _starts_settings_clause(tokens, i):
+            raise ReadOnlyQueryError(
+                "ClickHouse SETTINGS clauses are not allowed; quote an identifier named SETTINGS"
+            )
+
+
+def is_explain_ast(query: str) -> bool:
+    """Identify validated EXPLAIN AST queries, including leading comments."""
+    if "explain" not in query.lower():
+        return False
+    tokens, _ = _tokens(query)
+    return len(tokens) >= 2 and tokens[0].value == "EXPLAIN" and tokens[1].value == "AST"
+
+
 def sanitize_clickhouse_read_only_sql(query: str) -> str:
     """Keep one statement and reserve output format for the connector."""
     if not query or not query.strip():
         raise ReadOnlyQueryError("Query must not be empty")
+    if "\x00" in query:
+        raise ReadOnlyQueryError("SQL must not contain NUL bytes")
     stripped = query.strip()
     tokens, parser_compatible = _tokens(stripped)
     if not tokens:
@@ -129,14 +248,14 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             raise ReadOnlyQueryError(
                 "ClickHouse INTO OUTFILE is not allowed; results use managed files"
             )
-    # INSERT's FORMAT describes input data, not client output. The database's
-    # readonly setting refuses the statement as before.
-    if tokens and tokens[0].value == "INSERT":
-        return stripped
-    if any(token.kind == "word" and token.value == "FORMAT" for token in tokens):
-        # FORMAT is not a reserved identifier: only a dialect parse can tell
-        # an output clause from a column, alias, or function with that name.
-        # Queries without the token remain entirely in ClickHouse's grammar.
+    _require_read_statement(tokens)
+    # An output FORMAT needs a following identifier. A trailing alias,
+    # format(...), or format followed by punctuation cannot be that clause.
+    # Check every occurrence, including after any innocuous ones.
+    if any(
+        token.value == "FORMAT" and following.value not in {"(", ")", ",", ";", "=", "."}
+        for token, following in pairwise(tokens)
+    ):
         if not parser_compatible:
             # SQLGlot treats these native quote/whitespace forms as identifiers,
             # which can hide output clauses. Refuse rather than rewrite SQL.
@@ -149,7 +268,14 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             # Parse only through the last SQL token, excluding that semicolon
             # and trailing comments, including ClickHouse's // syntax.
             last_token = tokens[-2] if semicolons else tokens[-1]
-            trees = sqlglot.parse(stripped[:last_token.end], read="clickhouse")
+            # SQLGlot does not recognize native hex/bit literals. Their
+            # contents were checked as digits only. Mask just the prefix
+            # in the parser copy so they stay opaque string tokens.
+            parser_sql = list(stripped[:last_token.end])
+            for token in tokens:
+                if token.encoded_prefix is not None:
+                    parser_sql[token.encoded_prefix] = " "
+            trees = sqlglot.parse("".join(parser_sql), read="clickhouse")
         except SqlglotError as exc:
             raise ReadOnlyQueryError(
                 "Cannot validate ClickHouse FORMAT usage; quote identifiers named FORMAT "
@@ -175,4 +301,5 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
             raise ReadOnlyQueryError(
                 "ClickHouse FORMAT clauses are not allowed; results use TabSeparatedWithNames"
             )
+    _refuse_nested_commands(tokens)
     return stripped

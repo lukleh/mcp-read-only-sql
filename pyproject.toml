@@ -1,6 +1,6 @@
 [project]
 name = "mcp-read-only-sql"
-version = "0.9.1"
+version = "0.10.0"
 description = "MCP server for read-only SQL queries supporting PostgreSQL and ClickHouse"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,7 +28,7 @@ dependencies = [
     "mcp>=2.2.0,<2.3",
     "pyyaml>=6.0",
     "psycopg2-binary>=2.9.0",
-    "clickhouse-connect>=0.7.0",
+    "clickhouse-connect>=0.7.19",
     "urllib3>=1.26",
     "pglast>=8,<9",
     "sqlglot>=30.30,<30.31",

@@ -1,13 +1,7 @@
 """ClickHouse logins whose profile already enforces read-only.
 
-Such a profile locks the ``readonly`` and ``max_execution_time`` settings the
-connectors send with every query. Each connector reads ``system.settings``
-first, without any client-side settings, and sends only the settings the
-profile leaves changeable. A login whose profile locks ``readonly`` at 0 is
-refused. The answer is remembered per server, and a statement is never
-re-run with weaker settings: a statement's own SETTINGS clause produces the
-same refusal text, and re-running it without readonly=1 would run it
-unguarded.
+Only a locked mode 1 is acceptable. The query always carries readonly=1
+because the probe and execution can reach different servers.
 """
 
 import asyncio
@@ -147,13 +141,12 @@ class TestSettingsHelpers:
             "max_execution_time": 120,
         }
 
-    def test_readonly1_profile_gets_nothing(self):
-        assert decide_client_settings(READONLY1_PROFILE, 120) == {}
+    def test_readonly1_profile_keeps_readonly(self):
+        assert decide_client_settings(READONLY1_PROFILE, 120) == {"readonly": 1}
 
-    def test_readonly2_profile_keeps_the_timeout(self):
-        assert decide_client_settings(READONLY2_PROFILE, 120) == {
-            "max_execution_time": 120
-        }
+    def test_readonly2_profile_is_refused(self):
+        with pytest.raises(ConnectorError, match="locks readonly at 2"):
+            decide_client_settings(READONLY2_PROFILE, 120)
 
     def test_locked_timeout_keeps_readonly(self):
         assert decide_client_settings(TIMEOUT_LOCKED_PROFILE, 120) == {"readonly": 1}
@@ -177,6 +170,7 @@ class TestSettingsHelpers:
     def test_typed_rows_are_read_like_text(self):
         """clickhouse-connect returns typed values, clickhouse-client text."""
         assert decide_client_settings([("readonly", "1", 1)], 120) == {
+            "readonly": 1,
             "max_execution_time": 120
         }
 
@@ -239,26 +233,33 @@ class TestCLIProbe:
         assert "--ask-password" in query
 
     @pytest.mark.anyio
-    async def test_locked_setting_is_not_sent_and_the_answer_is_remembered(
-        self, clickhouse_config, monkeypatch
+    @pytest.mark.parametrize("locked", [TIMEOUT_LOCKED_PROFILE, READONLY1_PROFILE])
+    async def test_locked_timeout_is_not_sent_until_the_profile_allows_it(
+        self, clickhouse_config, monkeypatch, locked
     ):
         commands = _fake_clickhouse_client(
             monkeypatch,
-            [_probe(TIMEOUT_LOCKED_PROFILE), _ok("col\n", "1\n"), _ok("col\n", "2\n")],
+            [
+                _probe(locked), _ok("col\n", "1\n"),
+                _probe(NORMAL_PROFILE), _ok("col\n", "2\n"), _ok("col\n", "3\n"),
+            ],
         )
         connector = ClickHouseCLIConnector(clickhouse_config)
 
         assert await connector.execute_query("SELECT 1 + 1") == "col\n1"
         assert await connector.execute_query("SELECT 2 + 2") == "col\n2"
+        assert await connector.execute_query("SELECT 3 + 3") == "col\n3"
 
         assert [_query_of(cmd) for cmd in commands] == [
-            PROBE_QUERY, "SELECT 1 + 1", "SELECT 2 + 2"
-        ], "the second statement must not read system.settings again"
-        for cmd in commands[1:]:
-            assert "--readonly" in cmd and "--max_execution_time" not in cmd
+            PROBE_QUERY, "SELECT 1 + 1", PROBE_QUERY, "SELECT 2 + 2", "SELECT 3 + 3"
+        ], "only a complete answer is remembered"
+        first, *later = [cmd for cmd in commands if _query_of(cmd) != PROBE_QUERY]
+        assert "--readonly" in first and "--max_execution_time" not in first
+        for cmd in later:
+            assert "--readonly" in cmd and "--max_execution_time" in cmd
 
     @pytest.mark.anyio
-    async def test_readonly1_profile_sends_nothing(
+    async def test_readonly1_profile_sends_readonly(
         self, clickhouse_config, monkeypatch
     ):
         commands = _fake_clickhouse_client(
@@ -267,21 +268,15 @@ class TestCLIProbe:
 
         await ClickHouseCLIConnector(clickhouse_config).execute_query("SELECT 1")
 
-        assert "--readonly" not in commands[1]
+        assert "--readonly" in commands[1]
         assert "--max_execution_time" not in commands[1]
 
     @pytest.mark.anyio
-    async def test_readonly2_profile_keeps_the_timeout(
-        self, clickhouse_config, monkeypatch
-    ):
-        commands = _fake_clickhouse_client(
-            monkeypatch, [_probe(READONLY2_PROFILE), _ok("col\n", "1\n")]
-        )
-
-        await ClickHouseCLIConnector(clickhouse_config).execute_query("SELECT 1")
-
-        assert "--readonly" not in commands[1]
-        assert "--max_execution_time" in commands[1]
+    async def test_readonly2_profile_refuses_query(self, clickhouse_config, monkeypatch):
+        commands = _fake_clickhouse_client(monkeypatch, [_probe(READONLY2_PROFILE)])
+        with pytest.raises(ConnectorError, match="locks readonly at 2"):
+            await ClickHouseCLIConnector(clickhouse_config).execute_query("SELECT 1")
+        assert [_query_of(cmd) for cmd in commands] == [PROBE_QUERY]
 
     @pytest.mark.anyio
     async def test_readonly_locked_at_zero_refuses_the_statement(
@@ -297,28 +292,17 @@ class TestCLIProbe:
         assert [_query_of(cmd) for cmd in commands] == [PROBE_QUERY]
 
     @pytest.mark.anyio
-    async def test_running_without_readonly_is_reread_before_every_statement(
-        self, clickhouse_config, monkeypatch
-    ):
-        """Only a read-only profile makes dropping readonly=1 safe, and a
-        profile can change, so that answer is never trusted across statements."""
+    async def test_locked_profile_never_omits_readonly(self, clickhouse_config, monkeypatch):
         commands = _fake_clickhouse_client(
             monkeypatch,
-            [
-                _probe(READONLY2_PROFILE), _ok("col\n", "1\n"),  # first
-                _probe(NORMAL_PROFILE), _ok("col\n", "2\n"),  # profile changed
-            ],
+            [_probe(READONLY1_PROFILE), _ok("1"), _probe(READONLY1_PROFILE), _ok("2")],
         )
         connector = ClickHouseCLIConnector(clickhouse_config)
-
-        await connector.execute_query("SELECT 1 + 1")
-        await connector.execute_query("SELECT 2 + 2")
-
-        assert [_query_of(cmd) for cmd in commands] == [
-            PROBE_QUERY, "SELECT 1 + 1", PROBE_QUERY, "SELECT 2 + 2"
-        ]
-        assert "--readonly" not in commands[1]
-        assert "--readonly" in commands[3], "the statement runs with readonly again"
+        await connector.execute_query("SELECT 1")
+        await connector.execute_query("SELECT 2")
+        assert len(commands) == 4
+        for cmd in commands[1::2]:
+            assert cmd[cmd.index("--readonly") + 1] == "1"
 
     @pytest.mark.anyio
     async def test_settings_are_remembered_per_server(self, monkeypatch):
@@ -337,7 +321,7 @@ class TestCLIProbe:
         commands = _fake_clickhouse_client(
             monkeypatch,
             [
-                _probe(READONLY2_PROFILE), _ok("col\n", "1\n"),  # a: no readonly
+                _probe(READONLY1_PROFILE), _ok("col\n", "1\n"),  # a: no timeout
                 _probe(NORMAL_PROFILE), _ok("col\n", "1\n"),  # b: read on its own
                 _ok("col\n", "1\n"),  # b again: remembered
             ],
@@ -350,7 +334,7 @@ class TestCLIProbe:
 
         hosts = [cmd[cmd.index("--host") + 1] for cmd in commands]
         assert hosts == ["a.example.com"] * 2 + ["b.example.com"] * 3
-        assert "--readonly" not in commands[1], "a runs under its profile"
+        assert "--readonly" in commands[1] and "--max_execution_time" not in commands[1]
         assert "--readonly" in commands[3] and "--readonly" in commands[4]
 
     @pytest.mark.anyio
@@ -362,7 +346,7 @@ class TestCLIProbe:
             monkeypatch,
             [
                 _probe(NORMAL_PROFILE), _fail(READONLY2_REFUSAL),
-                _probe(READONLY2_PROFILE), _ok("col\n", "1\n"),
+                _probe(READONLY1_PROFILE), _ok("col\n", "1\n"),
             ],
         )
         connector = ClickHouseCLIConnector(clickhouse_config)
@@ -407,7 +391,15 @@ class TestCLIProbe:
     async def test_statement_refusal_never_reruns_without_readonly(
         self, clickhouse_config, monkeypatch
     ):
-        """A refusal caused by the statement's own SETTINGS clause is final."""
+        """A refusal caused by the statement's own SETTINGS clause is final.
+
+        The client check normally refuses the clause; bypass it to isolate
+        the connector's handling of the server's answer.
+        """
+        monkeypatch.setattr(
+            "mcp_read_only_sql.connectors.clickhouse.cli.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
+        )
         commands = _fake_clickhouse_client(
             monkeypatch, [_probe(NORMAL_PROFILE), _fail(STATEMENT_REFUSAL)]
         )
@@ -415,7 +407,7 @@ class TestCLIProbe:
 
         with pytest.raises(ConnectorError, match="max_threads"):
             await connector.execute_query(
-                "INSERT INTO t SETTINGS max_threads = 1 VALUES (1)"
+                "SELECT 1 SETTINGS max_threads = 1"
             )
 
         assert len(commands) == 2
@@ -430,7 +422,7 @@ class TestCLIProbe:
 
         with pytest.raises(ConnectorError, match="readonly mode"):
             await ClickHouseCLIConnector(clickhouse_config).execute_query(
-                "INSERT INTO t VALUES (1)"
+                "SELECT 1"
             )
 
         assert len(commands) == 2
@@ -544,25 +536,26 @@ class TestPythonProbe:
         assert captured["closed"] == 1
 
     @pytest.mark.anyio
-    async def test_locked_setting_is_not_sent_and_the_answer_is_remembered(
-        self, clickhouse_config, monkeypatch
+    @pytest.mark.parametrize("locked", [TIMEOUT_LOCKED_PROFILE, READONLY1_PROFILE])
+    async def test_locked_timeout_is_not_sent_until_the_profile_allows_it(
+        self, clickhouse_config, monkeypatch, locked
     ):
         captured = {}
-        _fake_get_client(monkeypatch, captured, [TIMEOUT_LOCKED_PROFILE, NORMAL_PROFILE])
+        _fake_get_client(monkeypatch, captured, [locked, NORMAL_PROFILE, locked])
         connector = ClickHousePythonConnector(clickhouse_config)
 
         await connector.execute_query("SELECT 1")
         await connector.execute_query("SELECT 2")
+        await connector.execute_query("SELECT 3")
 
-        # The second client would report a normal profile, but with readonly
-        # sent under the first answer the settings are not read again.
+        # Only the complete second answer is remembered.
+        full = {"readonly": 1, "max_execution_time": connector.query_timeout}
         assert captured["queries"] == [
-            ("SELECT 1", {"readonly": 1}),
-            ("SELECT 2", {"readonly": 1}),
+            ("SELECT 1", {"readonly": 1}), ("SELECT 2", full), ("SELECT 3", full),
         ]
 
     @pytest.mark.anyio
-    async def test_readonly1_profile_sends_nothing(
+    async def test_readonly1_profile_sends_readonly(
         self, clickhouse_config, monkeypatch
     ):
         captured = {}
@@ -570,25 +563,16 @@ class TestPythonProbe:
 
         await ClickHousePythonConnector(clickhouse_config).execute_query("SELECT 1")
 
-        assert captured["queries"] == [("SELECT 1", None)]
+        assert captured["queries"] == [("SELECT 1", {"readonly": 1})]
 
     @pytest.mark.anyio
-    async def test_readonly2_profile_is_reread_before_every_statement(
-        self, clickhouse_config, monkeypatch
-    ):
+    async def test_readonly2_profile_refuses_query(self, clickhouse_config, monkeypatch):
         captured = {}
-        _fake_get_client(monkeypatch, captured, [READONLY2_PROFILE, NORMAL_PROFILE])
-        connector = ClickHousePythonConnector(clickhouse_config)
-
-        await connector.execute_query("SELECT 1")
-        await connector.execute_query("SELECT 2")
-
-        timeout = clickhouse_config.query_timeout
-        assert captured["queries"] == [
-            ("SELECT 1", {"max_execution_time": timeout}),
-            # Without readonly the answer is not trusted across statements.
-            ("SELECT 2", {"readonly": 1, "max_execution_time": timeout}),
-        ]
+        _fake_get_client(monkeypatch, captured, [READONLY2_PROFILE])
+        with pytest.raises(ConnectorError, match="locks readonly at 2"):
+            await ClickHousePythonConnector(clickhouse_config).execute_query("SELECT 1")
+        assert "queries" not in captured
+        assert captured["closed"] == 1
 
     @pytest.mark.anyio
     async def test_readonly_locked_at_zero_refuses_the_statement(
@@ -644,9 +628,9 @@ class TestPythonProbe:
         await connector.execute_query("SELECT 1", server="a.example.com")
 
         assert seen == [
-            ("a.example.com", None),
+            ("a.example.com", {"readonly": 1}),
             ("b.example.com", full),
-            ("a.example.com", None),
+            ("a.example.com", {"readonly": 1}),
         ]
 
     @pytest.mark.anyio
@@ -672,6 +656,10 @@ class TestPythonProbe:
         _fake_get_client(
             monkeypatch, captured, [NORMAL_PROFILE], refuse=STATEMENT_REFUSAL
         )
+        monkeypatch.setattr(
+            "mcp_read_only_sql.connectors.clickhouse.python.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
+        )
         connector = ClickHousePythonConnector(clickhouse_config)
 
         with pytest.raises(ConnectorError, match="max_threads"):
@@ -685,7 +673,7 @@ class TestPythonProbe:
         self, clickhouse_config, monkeypatch, tmp_path
     ):
         captured = {}
-        _fake_get_client(monkeypatch, captured, [READONLY2_PROFILE])
+        _fake_get_client(monkeypatch, captured, [READONLY1_PROFILE])
         output = tmp_path / "out.tsv"
 
         await ClickHousePythonConnector(clickhouse_config).execute_query_to_file(
@@ -693,9 +681,7 @@ class TestPythonProbe:
         )
 
         assert output.read_bytes() == b"col\n1\n"
-        assert captured["stream_settings"] == {
-            "max_execution_time": clickhouse_config.query_timeout
-        }
+        assert captured["stream_settings"] == {"readonly": 1}
 
     @pytest.mark.anyio
     async def test_probe_failure_is_not_remembered(self, clickhouse_config, monkeypatch):
@@ -735,7 +721,7 @@ def _connector(implementation: str, username: str, password: str):
     return ClickHousePythonConnector(connection)
 
 
-PROFILE_USERS = [("readonly_user", "readonlypass"), ("readonly2_user", "readonly2pass")]
+PROFILE_USERS = [("readonly_user", "readonlypass")]
 
 
 async def _event_count(connector) -> int:
@@ -758,13 +744,22 @@ class TestAgainstFixture:
 
     @pytest.mark.parametrize(("username", "password"), PROFILE_USERS)
     async def test_profile_user_still_cannot_write(
-        self, implementation, username, password
+        self, implementation, username, password, monkeypatch
     ):
-        """The fixture grants INSERT, so only the profile's readonly refuses it."""
+        """Test the independent database layer with the client policy disabled."""
+        monkeypatch.setattr(
+            f"mcp_read_only_sql.connectors.clickhouse.{implementation}.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
+        )
         connector = _connector(implementation, username, password)
 
         with pytest.raises(ConnectorError, match="readonly mode"):
             await connector.execute_query("INSERT INTO events (user_id) VALUES (1)")
+
+    async def test_locked_mode_two_is_refused(self, implementation):
+        connector = _connector(implementation, "readonly2_user", "readonly2pass")
+        with pytest.raises(ConnectorError, match="locks readonly at 2"):
+            await connector.execute_query("SELECT 1")
 
     async def test_profile_alone_refuses_table_functions(self, implementation):
         """readonly_user holds the URL grant, so only the profile stops url()."""
@@ -784,10 +779,14 @@ class TestAgainstFixture:
         with pytest.raises(ConnectorError, match="cannot be made read-only"):
             await connector.execute_query("SELECT count() FROM events")
 
-    async def test_write_with_settings_clause_is_refused(self, implementation):
+    async def test_write_with_settings_clause_is_refused(self, implementation, monkeypatch):
         """The regression behind the probe: a full-privilege login, a write
         whose SETTINGS clause triggers the settings refusal first."""
         connector = _connector(implementation, "testuser", "testpass")
+        monkeypatch.setattr(
+            f"mcp_read_only_sql.connectors.clickhouse.{implementation}.sanitize_clickhouse_read_only_sql",
+            lambda query: query,
+        )
         before = await _event_count(connector)
 
         with pytest.raises(ConnectorError, match="readonly mode"):

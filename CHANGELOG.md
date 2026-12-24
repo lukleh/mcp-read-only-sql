@@ -7,6 +7,71 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+### Fixed
+
+- ClickHouse accepts more uses of `format` as a column, alias or function
+  with native literals and in read-only query plans. Python sends the output
+  format for `EXPLAIN AST` in the HTTP header so the plan describes the
+  submitted query and the TSV file retains its header.
+- The PostgreSQL Python connector works when a role or database sets a
+  `client_encoding` that cannot represent the query or that Python lacks.
+  Text in a `SQL_ASCII` database must be valid UTF-8 with both implementations;
+  read other text with `convert_to(column, 'SQL_ASCII')`.
+
+### Security
+
+- ClickHouse now filters commands before connecting and sends `readonly=1`
+  with every user query, including on locked mode-1 profiles. `CHECK TABLE`,
+  `CHECK GRANT`, `KILL`, `USE` and `EXPLAIN` of statements that are not reads
+  no longer run. Logins locked
+  to mode 2 must switch to mode 1. The minimum clickhouse-connect version
+  is 0.7.19 for managed result streaming.
+- PostgreSQL field notation no longer bypasses the function allow-list.
+  `(value).function` and `alias.function` call `function(value)`, which let a
+  query run functions the guard refuses in their normal spelling, such as
+  `pg_terminate_backend`, `pg_read_file`, `ts_stat` or a user-defined
+  `SECURITY DEFINER` function. Reported by Dennis Marchuk.
+  A real column can be refused when a visible function has the same name and the
+  guard cannot tell where the column comes from, for example after a wildcard in
+  a subquery. The error says how to rewrite the query. Functions listed in
+  `allowed_functions` need an explicit call.
+- PostgreSQL also refuses a call or field that shares its name with a visible
+  type of another schema, such as a domain named `lower`, because PostgreSQL can
+  read it as a cast. If a login searches another schema before `pg_catalog`,
+  types, system views and `=` operators there can no longer replace the built-in
+  ones a query uses.
+- PostgreSQL queries with more than 10,000 operators and keywords are refused.
+  They could crash the server process.
+- An `allowed_functions` entry without a schema no longer covers built-in
+  PostgreSQL functions. Change `pg_ls_waldir` to `pg_catalog.pg_ls_waldir`.
+- PostgreSQL refuses ambiguous custom function names. Sampling methods and
+  qualified operator schemas are checked as well. Qualify trusted helpers when
+  a catalog overload exists.
+  Positive sub-millisecond statement timeouts now use one millisecond.
+- PostgreSQL pins `standard_conforming_strings` and `client_encoding` before the
+  query is parsed. A role or database default that changed
+  either could turn part of a string literal into function calls or separate
+  statements, including ones that commit writes. The
+  `standard_conforming_strings` case was reported by Dennis Marchuk, who also
+  reported that the Python connector could misread strings on an `EUC_JP` database.
+- PostgreSQL refuses `table_to_xml`, `schema_to_xml`, `database_to_xml` and
+  their schema variants, which run SQL the guard cannot see. SQL/JSON functions
+  and `merge_action` are checked for visible routines of the same name, because
+  older servers resolve them through `search_path`. The `json_object` and
+  `normalize` cases were also reported by Dennis Marchuk.
+- On databases that do not use UTF-8, PostgreSQL queries with unquoted non-ASCII
+  names, or non-ASCII names that could exceed 63 bytes there, are refused. Such a
+  server lowercases or cuts them differently from the guard and could find
+  another function. Also reported by Dennis Marchuk.
+- ClickHouse line comments now end only at a line feed, as on the server. A
+  carriage return could hide a command from the guard.
+- ClickHouse refuses `PARALLEL WITH`, which appends statements of any kind, and
+  `SETTINGS` clauses, which could turn `readonly` off inside a subquery on some
+  server versions. Remove `SETTINGS` from existing queries, or quote an
+  identifier with that name.
+
 ## [0.9.1] - 2026-12-10
 
 ### Added

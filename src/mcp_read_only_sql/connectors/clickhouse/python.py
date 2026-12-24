@@ -21,9 +21,18 @@ from ...utils.ssh_tunnel_cli import CLISSHTunnel
 from ...utils.tsv_formatter import format_tsv_line
 from ..base import BaseConnector
 from .settings import PROBE_QUERY, decide_client_settings, refuses_sent_setting
-from .sql import sanitize_clickhouse_read_only_sql
+from .sql import is_explain_ast, sanitize_clickhouse_read_only_sql
 
 logger = logging.getLogger(__name__)
+
+
+def _use_ast_header(client: Client, query: str) -> bool:
+    # EXPLAIN AST absorbs a trailing FORMAT into the statement being
+    # explained. This HTTP client belongs to one operation, after its probe.
+    if not is_explain_ast(query):
+        return False
+    cast(httpclient.HttpClient, client).headers["X-ClickHouse-Format"] = "TabSeparatedWithNames"
+    return True
 
 
 class _QueryCancellation:
@@ -336,17 +345,7 @@ class ClickHousePythonConnector(BaseConnector):
         server_key: tuple[str, int] | None,
         cancellation: _QueryCancellation | None = None,
     ) -> tuple[Client, dict[str, object]]:
-        """Create the client and decide the settings to send on this server.
-
-        The client carries no settings of its own. When this server's answer
-        is unknown, ``PROBE_QUERY`` is run through it and the settings are
-        decided from the profile it reports, then remembered per server. An
-        answer without ``readonly`` is only safe while that server's profile
-        stays read-only, so it is not reused: ``system.settings`` is read
-        again for every statement. A login whose profile locks ``readonly``
-        at 0 is refused. Returns the client and the settings to send with
-        each query (possibly empty).
-        """
+        """Always attach readonly=1, even if a different backend answers the probe."""
         client_options = {}
         if is_ssh_tunnel and server_key is not None and original_port in (8443, 9440):
             client_options["server_host_name"] = server_key[0]
@@ -355,8 +354,13 @@ class ClickHousePythonConnector(BaseConnector):
         )
         if cancellation is not None:
             cancellation.watch(client)
+        # clickhouse-connect otherwise silently drops a setting that matches
+        # a locked profile. Forward this constant unchanged on every HTTP
+        # request. Copy the set so other clients retain normal validation.
+        if isinstance(client, httpclient.HttpClient):
+            client.valid_transport_settings = client.valid_transport_settings | {"readonly"}
         settings = self._decided_settings.get(server_key)
-        if settings is not None and "readonly" in settings:
+        if settings is not None:
             return client, settings
 
         try:
@@ -372,7 +376,9 @@ class ClickHousePythonConnector(BaseConnector):
                 self.username,
                 {"readonly", "max_execution_time"} - set(settings),
             )
-        if server_key is not None:
+        # A locked timeout may be unlocked later, and leaving it out causes no
+        # error that would tell us.
+        if server_key is not None and "max_execution_time" in settings:
             self._decided_settings[server_key] = settings
         return client, settings
 
@@ -428,6 +434,8 @@ class ClickHousePythonConnector(BaseConnector):
 
             # Execute query and get result
             try:
+                if _use_ast_header(client, query):
+                    return client.raw_query(query, settings=settings).decode("utf-8").removesuffix("\n")
                 result = client.query(
                     query, column_oriented=False, settings=settings or None
                 )
@@ -499,10 +507,11 @@ class ClickHousePythonConnector(BaseConnector):
 
             # The HTTP client returns a file-like response; cast for closing().
             try:
+                fmt = None if _use_ast_header(client, query) else "TabSeparatedWithNames"
                 raw_stream = cast(
                     IOBase,
                     client.raw_stream(
-                        query, fmt="TabSeparatedWithNames", settings=settings or None
+                        query, fmt=fmt, settings=settings or None
                     ),
                 )
             except ClickHouseError as exc:

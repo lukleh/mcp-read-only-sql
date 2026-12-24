@@ -13,7 +13,6 @@ from psycopg2 import extensions as psycopg_extensions
 from ...errors import ConnectorError
 from ...utils.sql_guard import (
     SHADOW_GUARD_PREFIX,
-    SHADOW_GUARD_SUFFIX,
     ReadOnlyQueryError,
     postgresql_shadow_query,
     postgresql_statement_is_select,
@@ -207,6 +206,9 @@ class PostgreSQLPythonConnector(BaseConnector):
             "user": self.username,
             "password": self.password,
             "connect_timeout": self.connection_timeout,
+            # psycopg2 encodes the query with this. A role default could be an
+            # encoding that cannot represent it, or that Python does not know.
+            "client_encoding": "UTF8",
             "options": _STARTUP_OPTIONS,
         }
         try:
@@ -239,7 +241,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         a statement the caller will not wait for is ended by the server.
         The transaction is rolled back when the block ends.
         """
-        statement_timeout_ms = int(min(self.query_timeout, self.hard_timeout) * 1000)
+        statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
         if cancellation is not None:
             cancellation.check()
         conn = self._connect(host, port, database)
@@ -253,6 +255,7 @@ class PostgreSQLPythonConnector(BaseConnector):
                     cancellation.check()
                 cursor.execute(
                     "SET TRANSACTION READ ONLY; "
+                    "SET LOCAL standard_conforming_strings = on; "
                     f"SET LOCAL statement_timeout = {statement_timeout_ms}"
                 )
                 self._reject_shadowed_names(cursor, shadow_query)
@@ -275,7 +278,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         shadows = [row[0] for row in cursor.fetchall()]
         if shadows:
             raise ReadOnlyQueryError(
-                f"{SHADOW_GUARD_PREFIX} {', '.join(shadows)} {SHADOW_GUARD_SUFFIX}"
+                f"{SHADOW_GUARD_PREFIX} {'; '.join(shadows)}"
             )
 
     @staticmethod

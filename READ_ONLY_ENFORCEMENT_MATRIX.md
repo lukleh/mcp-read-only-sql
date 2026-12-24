@@ -1,24 +1,10 @@
 # Read-Only Enforcement Matrix
 
-This document maps every SQL statement in PostgreSQL and ClickHouse that can
-modify data, schema, roles, configuration, or transaction state to the
-mechanisms that block it in the MCP Read-Only SQL server. For each database and
-connector implementation we list the relevant safeguards and available unit
-tests.
-
-Legend:
-
-- **CLI enforcement** – Guards applied by `PostgreSQLCLIConnector` or
-  `ClickHouseCLIConnector` before invoking the database CLI.
-- **Python enforcement** – Guards applied by `PostgreSQLPythonConnector` or
-  `ClickHousePythonConnector` via driver settings.
-- **Tests** – Current automated coverage. `Needs coverage` highlights gaps.
-- Unless otherwise stated, PostgreSQL failures surface with SQLSTATE `25006`
-  (`cannot execute <statement> in a read-only transaction`) and ClickHouse with
-  `READONLY`/`UNSUPPORTED` style errors emitted by the server when
-  `readonly=1` is active.
-
----
+Both implementations reject prohibited statement families before connection
+with `ReadOnlyQueryError`. Database errors apply when a statement reaches the
+server. A client refusal alone provides no evidence of a server refusal.
+The tables describe covered cases. Server versions, privileges and installed
+extensions affect the remaining behavior.
 
 ## PostgreSQL
 
@@ -26,24 +12,29 @@ Legend:
 
 - Both: `sanitize_postgresql_read_only_sql` parses the query with PostgreSQL's
   own grammar (`pglast`) before anything is sent. Every statement node in the
-  tree must be `SELECT`, `EXPLAIN` or `SHOW`; every function call must be on
+  tree must be `SELECT`, `EXPLAIN` or `SHOW`; every explicit function call must be on
   the allow-list of `pg_catalog` functions PostgreSQL declares `IMMUTABLE` or
   `STABLE` (plus a short reviewed list of read-only volatile ones, minus
-  `txid_current`, `pg_current_xact_id` and `ts_rewrite`), extended per
+  `txid_current`, `pg_current_xact_id`, `ts_rewrite` and the
+  `table_to_xml` family), extended per
   connection by `allowed_functions`. Operators and `TABLESAMPLE` methods
   outside `pg_catalog` are refused too. This is the layer that stops what a
   read-only transaction does not.
-- CLI: `psql --single-transaction` opens the transaction and the command
-  string starts with `SET TRANSACTION READ ONLY;` before the sanitized single
-  statement. `psql` always runs with `-v ON_ERROR_STOP=1` and
+- CLI: `psql --single-transaction` opens the transaction. A first `-c` string
+  sends `SET TRANSACTION READ ONLY;` and pins `client_encoding`,
+  `standard_conforming_strings` and `statement_timeout`. The sanitized single
+  statement follows in its own `-c` string, because PostgreSQL parses a whole
+  string before running any of it. `psql` always runs with `-v ON_ERROR_STOP=1` and
   `PGOPTIONS=-c default_transaction_read_only=on`. Output is read with `-q`
   and `--csv` (tab separator), so stdout carries only the header and the
   rows, fields containing a tab, a quote or a line break are quoted, and no
   line is filtered client-side.
 - Python: psycopg2 runs every statement inside one transaction whose first
-  statement is `SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ...`,
-  followed by the shadow-name check and then the query, the same shape as
-  the CLI. Nothing is session state, so a transaction pooler that hands
+  statement is `SET TRANSACTION READ ONLY; SET LOCAL
+  standard_conforming_strings = on; SET LOCAL statement_timeout = ...`,
+  followed by the shadow-name check and then the query. The connection asks
+  for `client_encoding=UTF8`, which psycopg2 then uses to encode the query.
+  Nothing is session state, so a transaction pooler that hands
   consecutive statements to different server connections cannot separate
   the guard from the query. The connection also asks for
   `options='-c default_transaction_read_only=on'` at startup and, like the
@@ -56,8 +47,9 @@ Legend:
 **What the read-only transaction alone does not stop.** For a role with the
 matching privilege (a superuser has all of them), `COPY ... TO PROGRAM`,
 `COPY ... TO '/path'`, `lo_export()`, `pg_read_file()`, `pg_terminate_backend()`,
-`pg_reload_conf()`, `set_config()`, replication-slot functions and `DO` blocks
-all succeed inside `SET TRANSACTION READ ONLY`. The AST guard refuses each of
+`pg_reload_conf()`, `set_config()`, replication-slot functions, `DO` blocks,
+`LOCK TABLE`, `ANALYZE`, `REINDEX`, `CLUSTER`, `CHECKPOINT`, `NOTIFY`, `LOAD`,
+`DISCARD PLANS` and a first `SET TRANSACTION READ WRITE` all succeed inside `SET TRANSACTION READ ONLY`. The AST guard refuses each of
 them before execution (`tests/test_sql_guard_postgresql.py`). The guard is a
 filter, not a privilege boundary: it cannot see inside views, user-defined
 types or casts that already exist in the database, and it does not reduce what
@@ -75,8 +67,8 @@ read.
 
 | Statements | CLI enforcement | Python enforcement | Tests |
 |------------|-----------------|--------------------|-------|
-| `BEGIN`, `START TRANSACTION`, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS AS TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | Sanitizer rejects transaction-control keywords; even if it reached `psql`, wrapper with `--single-transaction` keeps session read-only | Driver-created session already in autocommit read-only mode; attempts to switch raise SQLSTATE 25001/25006 | Covered by `test_postgresql_cli_blocks_transaction_control` and `test_postgresql_python_blocks_write_statements` |
-| `LOCK TABLE`, `UNLOCK` (via `LOCK TABLE ...`) | Read-only transaction prevents locks that imply write access | Same | Covered by `test_postgresql_cli_blocks_lock_statements` and `test_postgresql_python_blocks_write_statements` |
+| `BEGIN`, `START TRANSACTION`, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS AS TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | AST guard refuses by statement class before execution. The read-only transaction is no second layer here: `SET TRANSACTION READ WRITE` succeeds until the first query has run | Same | Covered by `test_postgresql_cli_blocks_transaction_control` and `test_postgresql_python_blocks_write_statements` |
+| `LOCK TABLE`, `UNLOCK` (via `LOCK TABLE ...`) | AST guard refuses by statement class. A read-only transaction does **not** block `LOCK TABLE` | Same | Covered by `test_postgresql_cli_blocks_lock_statements` and `test_postgresql_python_blocks_write_statements` |
 
 ### Data Definition Language (DDL)
 
@@ -91,7 +83,7 @@ read.
 
 | Statements | CLI enforcement | Python enforcement | Tests |
 |------------|-----------------|--------------------|-------|
-| `ANALYZE`, `VACUUM`, `VACUUM FULL`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `CHECKPOINT`, `DISCARD`, `LOAD`, `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `GRANT ... WITH ADMIN OPTION`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA`, `NOTIFY` (writes to WAL) | Read-only transaction / `default_transaction_read_only=on` rejects maintenance that writes catalog or data; configuration-changing `SET` commands restricted by read-only transaction (only safe `SET` allowed) | Same | Covered by `test_postgresql_cli_blocks_maintenance_statements` and `test_postgresql_python_blocks_write_statements` |
+| `ANALYZE`, `VACUUM`, `VACUUM FULL`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `CHECKPOINT`, `DISCARD`, `LOAD`, `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `GRANT ... WITH ADMIN OPTION`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA`, `NOTIFY` (writes to WAL) | AST guard refuses by statement class. The read-only transaction is a second layer only for `COMMENT`, `SECURITY LABEL`, `GRANT`, `REVOKE`, `REASSIGN OWNED`, `IMPORT FOREIGN SCHEMA` and `REFRESH MATERIALIZED VIEW`; it does **not** block `ANALYZE`, `REINDEX`, `CLUSTER`, `CHECKPOINT`, `LOAD`, `DISCARD PLANS` or `NOTIFY` | Same | Covered by `test_postgresql_cli_blocks_maintenance_statements` and `test_postgresql_python_blocks_write_statements` |
 | `DO`, `CALL`, `EXECUTE`, `PREPARE`, `DECLARE`/`FETCH`, `LISTEN`, `LOAD`, `SET`, `RESET` | AST guard refuses by statement class; `DO` in particular can run `COPY ... TO PROGRAM` inside a read-only transaction and is never sent | Same | Covered by `test_sql_guard_postgresql.py` and `test_postgresql_cli_blocks_procedural_statements` |
 
 ### Function Calls Inside SELECT
@@ -104,6 +96,7 @@ read.
 | SQL-executing helpers: `query_to_xml*`, `cursor_to_xml*`, `ts_rewrite(tsquery, text)`, `ts_stat`, `dblink*` | Same (`ts_rewrite` is excluded by hand; `dblink` lives outside `pg_catalog`) | Same | Same |
 | User-defined and extension functions (`public.f()`, `f()` not in `pg_catalog`) | Refused unless listed in the connection's `allowed_functions` | Same | Covered by `test_allowed_functions_extend_the_policy_per_connection` |
 | Shadowing through `search_path`: a `public.length(text)` or `public.@@@` planted by another database user, invoked as the bare `length(...)` / `1 @@@ 2` | `postgresql_shadow_query` lists the query's bare names; a `DO` block in the psql transaction asks `pg_proc`/`pg_operator` for non-`pg_catalog` definitions visible via `current_schemas(true)` and raises before the query runs. Name-based on purpose: a visible `public.upper(integer)` refuses `upper('x')` although PostgreSQL would pick the catalog overload; the error names the offender and the qualified spelling. A `schema.name` entry in `allowed_functions` pins the bare call to that schema | Same check as a plain `SELECT` before the query | Covered by `test_shadow_query_*`, `test_postgresql_cli_runs_shadow_guard_and_surfaces_it`, `test_postgres_real_refuses_names_shadowed_on_search_path`, `test_postgres_real_overload_of_catalog_name_is_refused_conservatively` and `test_postgres_real_qualified_allowance_pins_bare_call_to_its_schema` against planted fixtures |
+| Field notation: `(value).f`, `alias.f`, which PostgreSQL runs as `f(value)` when the value has no column `f` | `postgresql_shadow_query` also lists those names; the same `DO` block refuses the query when a visible function callable with one argument, `pg_catalog` included, is not on the allow-list. `allowed_functions` entries need an explicit call. Names confirmed as columns of their table, sub-select or CTE are exempt | Same check as a plain `SELECT` before the query | Covered by `test_shadow_query_checks_field_notation`, `tests/test_guard_paths.py`, `test_postgres_real_refuses_functions_called_through_field_notation` and `test_postgres_real_field_notation_check_keeps_columns_working` |
 
 ### Additional Notes
 
@@ -119,87 +112,96 @@ read.
 
 ---
 
+### Function resolution and fields
+
+Both implementations check the visible schemas of custom bare calls, including
+catalog overloads. An unqualified configuration entry requires a single visible
+schema. A qualified entry restricts calls to the named schemas. Configuration
+trusts all overloads within that scope. Field notation is checked separately
+for visible one-argument functions, including default and variadic arguments.
+Use explicit calls for trusted custom routines.
+
+The guard recognizes column alias lists and named outputs of derived tables,
+CTEs and set operations. It looks for the alias from the inside out, as
+PostgreSQL does, and requires every item the alias could mean to have the
+column. For table and view references it checks `pg_attribute` for
+a matching live column on the resolved relation. Proof applies only to that
+reference. An unresolved reference elsewhere still requires the function
+check. Wildcards, partial column alias lists, functions without a column list
+and parenthesized composite expressions may still receive a conservative refusal. The checks run in the
+query transaction and assume trusted schemas and stable definitions.
+
+The guard reads names as UTF-8. On a database with another `server_encoding`,
+PostgreSQL can lowercase unquoted non-ASCII letters and cuts long names at a
+different character. There the guard refuses unquoted non-ASCII names, and
+quoted ones that could exceed 63 bytes when each non-ASCII character takes 4.
+Quoted shorter names work.
+
+PostgreSQL reads `name(value)`, and a field that is not a column, as a cast when
+a visible type has that name. The check therefore covers types outside
+`pg_catalog` as well as functions. Row types cannot be reached this way, enums
+only matter when they have a cast with a function, and fields of a subquery or
+CTE cannot be casts.
+
+When the login searches another schema before `pg_catalog`, objects there can
+hide built-in ones. The guard checks the type names and `pg_*` relations a query
+uses without a schema, and all types for `pg_input_is_valid()` and
+`pg_input_error_info()`, which take a type name as text. `pg_get_viewdef()` and `pg_get_ruledef()`, also behind
+`pg_views`, `pg_rules`, `pg_matviews` and `information_schema.views`, run
+internal SQL with an unqualified `=`, so a visible replacement of a built-in `=`
+refuses them. PostgreSQL 13 and older also resolve names inside some built-in SQL
+functions this way, which the guard does not check.
+
+The PostgreSQL parser crashes on chains of about 17,000 links, such as `1+1+1`
+or `UNION`. Queries with more than 10,000 operators and keywords are refused
+before parsing.
+
+Unqualified `TABLESAMPLE` methods are checked for a visible non-catalog
+handler with the exact `internal` argument. A same-named scalar overload
+does not by itself block ordinary sampling.
+
 ## ClickHouse
 
-**Connector recap**
+Both connectors apply the same command and output policy. The CLI passes
+`--readonly 1` and Python sends `readonly=1` on both query and streaming HTTP
+requests. The settings probe determines whether the timeout can also be sent.
+A locked mode other than 1 fails closed. A refusal never causes a retry with
+fewer settings.
 
-- CLI: executes `clickhouse-client` with `--readonly=1`, `--max_execution_time`,
-  and `--connect_timeout`. SSH tunnelling adjusts ports but leaves the server in
-  read-only mode.
-- Python: sends `settings={'readonly': 1, 'max_execution_time':
-  query_timeout}` with every `client.query` / `client.raw_stream` call.
-  Requests are executed via HTTP/HTTPS (or tunneled) and ClickHouse enforces
-  read-only semantics.
-- Both: a login whose profile already sets `readonly` (1 or 2) refuses these
-  client-side settings (`Cannot modify '<setting>' setting in readonly
-  mode`), and a profile constraint can lock either one
-  (`SETTING_CONSTRAINT_VIOLATION`). Before the first statement on a server,
-  each connector runs `SELECT name, value, readonly FROM system.settings`
-  for the two names, with no client-side settings, and sends only the
-  settings whose `readonly` column is 0. `system.settings` is readable by
-  every login. A profile that locks `readonly` at 0 leaves no way to make
-  the login read-only, and the connector refuses to run statements for it.
-  The decision is remembered per server; one without `readonly` is read
-  again before every statement, since only a read-only profile makes it
-  safe. A statement is never re-run with weaker settings: its own
-  `SETTINGS` clause produces the same refusal text, and re-running it
-  without `readonly=1` would run it unguarded; such a refusal of a sent
-  setting only forgets the remembered decision. Covered by
-  `tests/test_clickhouse_readonly_profiles.py` against fixture users
-  `readonly_user` (readonly=1, with the `URL`, `CREATE TEMPORARY TABLE` and
-  `INSERT` grants so the profile alone is what refuses `url()` and writes),
-  `readonly2_user`, `locked_user` (readonly locked at 0), plus a write with
-  a `SETTINGS` clause on the full-privilege login.
+| Command family | Client behavior | Evidence |
+| --- | --- | --- |
+| SELECT, WITH … SELECT, FROM, VALUES, SHOW, DESCRIBE, DESC, EXISTS, read EXPLAIN | Accept supported syntax and reserve result formatting | `test_clickhouse_sql.py`, live examples in `test_guard_paths.py` |
+| INSERT, ALTER mutations, OPTIMIZE, CREATE, DROP, TRUNCATE, access management | Reject before connecting | `test_clickhouse_blocks_commands_before_connecting` and live server subset below |
+| SYSTEM, KILL, SET, USE, BACKUP, RESTORE, CHECK TABLE and unknown commands | Reject before connecting | Command policy tests in `test_security_readonly.py` and `test_clickhouse_sql.py` |
+| Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
+| PARALLEL WITH, SETTINGS clauses at any depth | Reject before connecting | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
 
-### Data Manipulation & Mutations
+The [server permissions reference](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries)
+documents exceptions including backups and cancellation of one's own queries.
+[CHECK TABLE](https://clickhouse.com/docs/sql-reference/statements/check-table)
+can restore missing checksums. Restrict the login independently.
 
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `INSERT`, `INSERT INTO ... VALUES`, `INSERT INTO ... SELECT`, `INSERT INTO ... FORMAT`, `INSERT WITH PARTITION`, `OPTIMIZE TABLE ... FINAL` (mutating), `ALTER TABLE ... UPDATE`, `ALTER TABLE ... DELETE`, `ALTER TABLE ... MATERIALIZE COLUMN`, `ALTER TABLE ... MATERIALIZE STATISTICS`, `ALTER TABLE ... MATERIALIZE INDEX`, `ALTER TABLE ... CLEAR COLUMN`, `ALTER TABLE ... CLEAR INDEX`, `ALTER TABLE ... CLEAR PROJECTION`, `ALTER TABLE ... FREEZE` (writes snapshot), `ALTER TABLE ... UNFREEZE`, `ALTER TABLE ... MOVE PART`, `ALTER TABLE ... MOVE PARTITION`, `ALTER TABLE ... ATTACH PART`, `ALTER TABLE ... DETACH PART`, `ALTER TABLE ... FETCH PART`, `ALTER TABLE ... REPLACE PARTITION`, `ALTER TABLE ... DROP PART`, `ALTER TABLE ... DROP PARTITION`, `ALTER TABLE ... ATTACH PARTITION`, `ALTER TABLE ... DETACH PARTITION`, `ALTER TABLE ... CLEAR COLUMN`, `ALTER TABLE ... MODIFY TTL`, `ALTER TABLE ... RENAME`, `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... DROP COLUMN`, `ALTER TABLE ... MODIFY COLUMN`, `ALTER TABLE ... COMMENT COLUMN`, `ALTER TABLE ... ORDER BY`, `ALTER TABLE ... SAMPLE BY`, `ALTER TABLE ... ADD|DROP CLUSTER BY`, `ALTER TABLE ... SETTINGS`, `ALTER TABLE ... RESET SETTINGS`, `ALTER TABLE ... REMOVE TTL`, `ALTER TABLE ... MATERIALIZE TTL`, `ALTER TABLE ... DELETE WHERE`, `ALTER TABLE ... UPDATE ... WHERE`, `ALTER TABLE ... MATERIALIZE ORDER BY`, `ALTER TABLE ... MATERIALIZE COLUMN`, `ALTER TABLE ... CONVERT`, `ALTER TABLE ... FREEZE PARTITION`, `ALTER TABLE ... UNFREEZE PARTITION` | `--readonly=1` makes `clickhouse-client` reject every mutation with error `READONLY` 164; mutations never run | `settings={'readonly': 1}` blocks mutations identically | Covered by `test_clickhouse_cli_blocks_mutations` and `test_clickhouse_python_blocks_mutations` |
+## Live evidence
 
-### Data Definition & Dictionary Statements
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `CREATE DATABASE`, `ATTACH DATABASE`, `DETACH DATABASE`, `DROP DATABASE`, `ALTER DATABASE`, `RENAME DATABASE`, `CREATE TABLE`, `CREATE TABLE ... AS`, `CREATE TABLE ... ENGINE`, `CREATE TABLE ... TTL`, `CREATE TABLE ... SELECT`, `CREATE TABLE ... LIKE`, `CREATE TABLE ... ON CLUSTER`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `DETACH TABLE`, `ATTACH TABLE`, `EXCHANGE TABLES`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE LIVE VIEW`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP LIVE VIEW`, `CREATE DICTIONARY`, `ALTER DICTIONARY`, `DROP DICTIONARY`, `RENAME DICTIONARY`, `CREATE FUNCTION`, `DROP FUNCTION`, `CREATE ROW POLICY`, `ALTER ROW POLICY`, `DROP ROW POLICY`, `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `SET DEFAULT ROLE`, `CREATE USER`, `ALTER USER`, `DROP USER`, `CREATE QUOTA`, `ALTER QUOTA`, `DROP QUOTA`, `CREATE SETTINGS PROFILE`, `ALTER SETTINGS PROFILE`, `DROP SETTINGS PROFILE`, `CREATE RESOURCE GROUP`, `ALTER RESOURCE GROUP`, `DROP RESOURCE GROUP`, `CREATE NAMED COLLECTION`, `ALTER NAMED COLLECTION`, `DROP NAMED COLLECTION`, `CREATE LOG`, `DROP LOG` | `--readonly=1` disallows DDL; ClickHouse returns `Cannot execute <command> in readonly mode` | Same via driver settings | Covered by `test_clickhouse_cli_blocks_ddl` and `test_clickhouse_python_blocks_mutations` |
-
-### System & Administrative Commands
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `SYSTEM RELOAD CONFIG`, `SYSTEM DROP QUERY CACHE`, `SYSTEM DROP DNS CACHE`, `SYSTEM RELOAD DICTIONARIES`, `SYSTEM RELOAD MODELS`, `SYSTEM RELOAD SIZES`, `SYSTEM START/STOP MERGES`, `SYSTEM START/STOP TTL MERGES`, `SYSTEM DROP REPLICA`, `SYSTEM SYNC REPLICA`, `SYSTEM FLUSH LOGS`, `SYSTEM FLUSH DISTRIBUTED`, `SYSTEM START DISTRIBUTED SENDS`, `SYSTEM STOP DISTRIBUTED SENDS`, `SYSTEM START FETCHES`, `SYSTEM STOP FETCHES`, `SYSTEM START REPLICATION QUEUES`, `SYSTEM STOP REPLICATION QUEUES`, `SYSTEM UNFREEZE`, `SYSTEM DELETE OLD TEMPORARY DIRECTORIES`, `SYSTEM SHUTDOWN`, `SYSTEM KILL`, `SYSTEM SUSPEND`, `SYSTEM RESUME`, `SYSTEM DROP FILESYSTEM CACHE`, `SYSTEM DROP MARK CACHE`, `SYSTEM DROP UNCOMPRESSED CACHE`, `SYSTEM DROP COMPILED EXPRESSION CACHE`, `SYSTEM DROP MMSCACHE`, `SYSTEM DROP QUERY CACHE`, `SYSTEM DROP MUTATION` | `--readonly=1` rejects `SYSTEM` commands impacting state | Same | Covered by `test_clickhouse_cli_blocks_system_commands` and `test_clickhouse_python_blocks_mutations` |
-| `KILL QUERY`, `KILL MUTATION` | Rejected because readonly | Same | Covered by `test_clickhouse_cli_blocks_kill_statements` and `test_clickhouse_python_blocks_mutations` |
-| `SET` (session), `RESET`, `USE`, `SET SETTINGS PROFILE`, `SET ROLE`, `SET QUOTA`, `SET DEFAULT ROLE`, `SET SESSION`, `SET PROFILE` | Session-affecting statements allowed unless ClickHouse forbids in readonly; no data mutation | Allowed | **Optional** |
-
-### Miscellaneous
-
-| Statements | CLI enforcement | Python enforcement | Tests |
-|------------|-----------------|--------------------|-------|
-| `ALTER LIVE VIEW`, `REFRESH VIEW`, `WATCH` (streaming), `CHECK TABLE`, `CHECK PARTITION`, `EXISTS`, `SHOW TABLES`, `DESCRIBE`, `EXPLAIN`, `EXCHANGE`, `CALL` (table functions) | Mutating variants blocked; read-only mode allows introspection commands | Same | `WATCH`, `CHECK`, etc. **Needs coverage** |
-
-### Additional Notes
-
-- ClickHouse’s `readonly=1` prohibits any statement that changes data, metadata,
-  or configuration except for session-level `SET`. Even commands not explicitly
-  listed above (e.g., new DDL syntax) are covered by the server setting.
-- Mutations queued via `ALTER TABLE ... UPDATE/DELETE` never start because the
-  server rejects the initial statement; no background processing occurs.
-- Advanced PostgreSQL attack patterns such as multi-statement payloads (`COMMIT; INSERT ...`),
-  `COPY ... PROGRAM`, `MERGE`, procedural `DO`/`CALL`, transaction
-  manipulation (`PREPARE TRANSACTION`, `ROLLBACK PREPARED`), and
-  side-effecting function calls inside a plain `SELECT` are enumerated in
-  the tables above and asserted by `tests/test_sql_guard_postgresql.py`,
-  `test_postgresql_cli_blocks_write_statements`,
-  `test_postgresql_cli_blocks_transaction_control`, and
-  `test_postgresql_cli_blocks_procedural_statements` (with matching Python
-  connector tests and live Docker coverage). Similar high-impact ClickHouse
-  commands—including `ALTER ... UPDATE/DELETE`, partition management, and
-  `SYSTEM`/`KILL` operations—are checked by the ClickHouse suites.
-
----
-
-## Test Coverage Summary
-
-- PostgreSQL coverage is provided by `tests/test_sql_guard_postgresql.py` (the AST policy: allowed shapes, every enumerated write statement, read-only-transaction escapes, `allowed_functions`) and the shared parameterized connector suites (`test_postgresql_cli_blocks_*` and `test_postgresql_python_blocks_write_statements`). `test_postgres_real_server_rejects_mutations_without_client_guard` bypasses the guard against Docker PostgreSQL to prove the read-only transaction still holds on its own.
-- ClickHouse coverage mirrors this approach through `test_clickhouse_cli_blocks_*` and `test_clickhouse_python_blocks_mutations`, asserting the `readonly=1` guard across DML, DDL, and `SYSTEM`/`KILL` commands.
-- Integration tests with live databases remain valuable for end-to-end validation, but unit tests now ensure each statement category is wired to fail fast in read-only mode.
+- `tests/test_e2e_read_only.py` starts the real server process, speaks MCP to
+  it over stdio and covers both databases and both implementations, directly
+  and through the SSH bastion. It runs everyday reads with exact results, the
+  statement lists, and crafted attempts to get past the guard. Data, schema,
+  grants, container files and an unrelated running query are compared before
+  and after through the database's own client. It also covers PostgreSQL role
+  settings, ClickHouse login profiles and timeouts.
+- `tests/test_security_readonly_integration.py` isolates the database layer by
+  disabling only client statement checks in tests. It checks PostgreSQL
+  transaction refusals and ClickHouse read-only errors for the fixture lists
+  in `tests/sql_statement_lists.py`. The latter include INSERT, ALTER UPDATE,
+  ALTER DELETE, TRUNCATE, CREATE and DROP. Other command families have client
+  coverage without a claim that the server independently refuses every case.
+- `tests/test_guard_paths.py` exercises both implementations against both
+  databases, directly and through the MCP file tool. It compares rows and
+  schema before and after refused queries and checks that no failed result
+  files remain. It also checks PostgreSQL computed fields and name collisions,
+  observes actual HTTP settings and simulates a different ClickHouse profile
+  at probe time while executing reads on a real writable fixture.
+- `tests/test_clickhouse_readonly_profiles.py` covers real locked profiles,
+  statement settings, and simulated refusal and cache behavior. Simulated
+  errors test handling only.

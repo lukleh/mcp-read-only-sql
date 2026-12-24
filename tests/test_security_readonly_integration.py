@@ -40,25 +40,7 @@ CLICKHOUSE_BASE_CONFIG = {
 }
 
 
-def _is_readonly_error(message: str) -> bool:
-    lowered = message.lower()
-    keywords = [
-        "read only",
-        "read-only",
-        "readonly",
-        "cannot execute",
-        "permission denied",
-        "readonly mode",
-    ]
-    return any(keyword in lowered for keyword in keywords)
-
-
-async def _verify_connection(connector, vendor: str):
-    """Ensure the target database is reachable; otherwise skip."""
-    try:
-        await connector.execute_query("SELECT 1")
-    except Exception as exc:  # pragma: no cover - only exercised when docker is absent
-        pytest.skip(f"{vendor} not reachable: {exc}")
+pytestmark = pytest.mark.usefixtures("docker_check")
 
 
 def _build_postgres_connector(implementation: str):
@@ -88,14 +70,9 @@ def _build_clickhouse_connector(implementation: str):
 @pytest.mark.parametrize("statement", POSTGRESQL_INTEGRATION_BLOCKED_STATEMENTS)
 async def test_postgres_real_blocks_mutations(implementation, statement):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
-    with pytest.raises(ReadOnlyQueryError) as exc_info:
+    with pytest.raises(ReadOnlyQueryError, match="read-only"):
         await connector.execute_query(statement)
-
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected read-only error for {statement}"
 
 
 @pytest.mark.anyio
@@ -108,7 +85,6 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
 ):
     """The read-only transaction still holds when the AST guard is bypassed."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     module = "mcp_read_only_sql.connectors.postgresql." + implementation
     monkeypatch.setattr(
@@ -120,12 +96,8 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
         lambda query, allowed_functions=(): None,
     )
 
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(RuntimeError, match="read-only transaction"):
         await connector.execute_query(statement)
-
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected server-side read-only error for {statement}"
 
 
 @pytest.mark.anyio
@@ -135,7 +107,6 @@ async def test_postgres_real_server_rejects_mutations_without_client_guard(
 @pytest.mark.parametrize("query", POSTGRESQL_ALLOWED_LITERAL_QUERIES)
 async def test_postgres_real_allows_selects_with_keywords(implementation, query):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     result = await connector.execute_query(query)
     assert "INSERT" in result, "Keyword inside literal should be preserved"
@@ -157,7 +128,6 @@ async def test_postgres_real_refuses_names_shadowed_on_search_path(
 ):
     """docker/postgres/init/03_shadows.sql plants public.md5 and public.@@@."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     with pytest.raises(ReadOnlyQueryError) as exc_info:
         await connector.execute_query(query)
@@ -172,13 +142,150 @@ async def test_postgres_real_refuses_names_shadowed_on_search_path(
 @pytest.mark.security
 @pytest.mark.docker
 @pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query,function",
+    [
+        ("SELECT (0).pg_terminate_backend", "pg_catalog.pg_terminate_backend("),
+        ("SELECT ('/etc/hostname'::text).pg_read_file", "pg_catalog.pg_read_file(text)"),
+        (
+            "SELECT e.pg_read_file FROM unnest(ARRAY['/etc/hostname']) AS e",
+            "pg_catalog.pg_read_file(text)",
+        ),
+        (
+            (
+                "SELECT unnest.pg_read_file, "
+                "(SELECT 1 FROM (SELECT 1 AS pg_read_file) AS unnest) "
+                "FROM unnest(ARRAY['/etc/hostname'])"
+            ),
+            "pg_catalog.pg_read_file(text)",
+        ),
+        ("SELECT ('/etc/hostname'::text).pg_read_file.length", "pg_catalog.pg_read_file(text)"),
+        ("SELECT ('select null::tsvector'::text).ts_stat", "pg_catalog.ts_stat("),
+        ("SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+        ("SELECT ('x'::text).field_default", "public.field_default(text, integer)"),
+        ("SELECT u.user_secret FROM users u", "public.user_secret("),
+        ("SELECT ('x'::text).md5", "public.md5(text)"),
+        ("EXPLAIN ANALYZE SELECT ('x'::text).field_probe", "public.field_probe(text)"),
+    ],
+)
+async def test_postgres_real_refuses_functions_called_through_field_notation(
+    implementation, query, function
+):
+    connector = _build_postgres_connector(implementation)
+
+    with pytest.raises(ReadOnlyQueryError) as exc_info:
+        await connector.execute_query(query)
+    assert function in str(exc_info.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        # public.username(users) exists, but a real column always wins.
+        "SELECT u.username FROM users u ORDER BY u.id",
+        "SELECT users.username FROM public.users",
+        "SELECT u.username FROM users u, generate_series(1, 1)",
+        "WITH c AS (SELECT u.username FROM users u) SELECT c.username FROM c",
+        "SELECT s.username FROM (SELECT username FROM users) s",
+        "SELECT ('x'::text).length",
+        "SELECT (u).email FROM users u",
+        "SELECT c.relname, c.oid, c.ctid FROM pg_catalog.pg_class c LIMIT 1",
+    ],
+)
+async def test_postgres_real_field_notation_check_keeps_columns_working(
+    implementation, query
+):
+    connector = _build_postgres_connector(implementation)
+
+    result = await connector.execute_query(query)
+    assert len(result.splitlines()) > 1
+    assert "called" not in result
+
+
+@pytest.fixture
+def postgres_login():
+    """A login that may write one table, plus an admin cursor to configure it."""
+    server = docker_test_server("postgresql")
+    try:
+        admin = psycopg2.connect(
+            host=server["host"], port=server["port"], dbname="testdb",
+            user="testuser", password="testpass", connect_timeout=5,
+        )
+    except psycopg2.OperationalError as exc:  # pragma: no cover - docker is absent
+        pytest.skip(f"PostgreSQL not reachable: {exc}")
+    admin.autocommit = True
+    name = f"lexing_{uuid4().hex[:12]}"
+    with admin.cursor() as cursor:
+        cursor.execute(f"CREATE ROLE {name} LOGIN PASSWORD 'testpass'")
+        try:
+            cursor.execute(f"CREATE TABLE public.{name} AS SELECT 1 AS id")
+            cursor.execute(f"ALTER TABLE public.{name} OWNER TO {name}")
+            yield cursor, name
+        finally:
+            cursor.execute(f"DROP TABLE public.{name}")
+            cursor.execute(f"DROP ROLE {name}")
+    admin.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+@pytest.mark.parametrize(
+    ("setting", "value", "opening"),
+    [
+        ("standard_conforming_strings", "off", r"'\''"),
+        ("client_encoding", "SJIS", "E'\u00c3\\'"),
+        ("client_encoding", "GBK", "E'\u3042\\'"),
+    ],
+)
+async def test_postgres_real_role_settings_cannot_split_a_string(
+    implementation, setting, value, opening, postgres_login
+):
+    """The server must see one string wherever the guard's parser saw one."""
+    cursor, name = postgres_login
+    cursor.execute(f"ALTER ROLE {name} SET {setting} = '{value}'")
+    connector = type(_build_postgres_connector(implementation))(
+        make_connection({**POSTGRES_BASE_CONFIG, "username": name})
+    )
+    payload = f"; commit; begin read write; delete from public.{name}; commit; --"
+    query = f"SELECT {opening}{payload}' AS text"
+    assert payload in await connector.execute_query(query)
+    cursor.execute(f"SELECT count(*) FROM public.{name}")
+    assert cursor.fetchone() == (1,), "the query deleted rows"
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+async def test_postgres_real_allowed_function_needs_an_explicit_call(
+    implementation,
+):
+    connector = _build_postgres_connector(implementation)
+    config = make_connection(
+        {**POSTGRES_BASE_CONFIG, "allowed_functions": ["public.field_probe"]}
+    )
+    allowed = type(connector)(config)
+    assert "called" in await allowed.execute_query("SELECT public.field_probe('x'::text)")
+    with pytest.raises(ReadOnlyQueryError, match="field_probe"):
+        await allowed.execute_query("SELECT ('x'::text).field_probe")
+
+
+@pytest.mark.anyio
+@pytest.mark.security
+@pytest.mark.docker
+@pytest.mark.parametrize("implementation", ["python", "cli"])
 async def test_postgres_real_overload_of_catalog_name_is_refused_conservatively(
     implementation,
 ):
     """public.upper(integer) is visible; upper('x') would resolve to pg_catalog, but
     the name-based check refuses it and says how to proceed."""
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     with pytest.raises(ReadOnlyQueryError) as exc_info:
         await connector.execute_query("SELECT upper('x')")
@@ -206,7 +313,6 @@ async def test_postgres_real_qualified_allowance_pins_bare_call_to_its_schema(
         return PostgreSQLPythonConnector(config)
 
     connector = build(["public.review_helper"])
-    await _verify_connection(connector, "PostgreSQL")
 
     # Bare call would resolve to shadow.review_helper(), not the allowed schema.
     with pytest.raises(ReadOnlyQueryError) as exc_info:
@@ -245,7 +351,6 @@ async def test_postgres_qualified_allowance_rejects_quoted_dotted_identifier(
 @pytest.mark.parametrize("implementation", ["python", "cli"])
 async def test_postgres_real_blocks_transaction_escape(implementation):
     connector = _build_postgres_connector(implementation)
-    await _verify_connection(connector, "PostgreSQL")
 
     payload = "SET transaction_read_only TO false ; DROP TABLE newtable"
     with pytest.raises(ReadOnlyQueryError):
@@ -257,16 +362,20 @@ async def test_postgres_real_blocks_transaction_escape(implementation):
 @pytest.mark.docker
 @pytest.mark.parametrize("implementation", ["python", "cli"])
 @pytest.mark.parametrize("statement", CLICKHOUSE_INTEGRATION_BLOCKED_STATEMENTS)
-async def test_clickhouse_real_blocks_mutations(implementation, statement):
+async def test_clickhouse_real_server_rejects_mutations_without_client_guard(
+    implementation, statement, monkeypatch
+):
+    # Exercise the independent server layer against the disposable fixture.
+    monkeypatch.setattr(
+        f"mcp_read_only_sql.connectors.clickhouse.{implementation}.sanitize_clickhouse_read_only_sql",
+        lambda query: query,
+    )
     connector = _build_clickhouse_connector(implementation)
-    await _verify_connection(connector, "ClickHouse")
 
     with pytest.raises(RuntimeError) as exc_info:
         await connector.execute_query(statement)
 
-    assert _is_readonly_error(
-        str(exc_info.value)
-    ), f"Expected read-only error for {statement}"
+    assert "readonly mode" in str(exc_info.value).lower()
 
 
 @pytest.mark.anyio
@@ -276,7 +385,6 @@ async def test_clickhouse_real_blocks_mutations(implementation, statement):
 @pytest.mark.parametrize("query", CLICKHOUSE_ALLOWED_LITERAL_QUERIES)
 async def test_clickhouse_real_allows_selects_with_keywords(implementation, query):
     connector = _build_clickhouse_connector(implementation)
-    await _verify_connection(connector, "ClickHouse")
 
     result = await connector.execute_query(query)
     assert "INSERT" in result, "Keyword inside literal should be preserved"

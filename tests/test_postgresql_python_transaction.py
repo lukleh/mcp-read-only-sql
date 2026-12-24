@@ -138,27 +138,30 @@ class TestTransaction:
 
         assert await connector.execute_query("SELECT 1") == "col\n1"
 
+        assert log[0][1]["client_encoding"] == "UTF8", "a role default must not apply"
         (conn,) = connections
         assert conn.autocommit is False, "psycopg2 must open a transaction"
         first, *rest = _executed(log)
-        assert first.startswith("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = ")
+        assert first.startswith("SET TRANSACTION READ ONLY; ")
+        assert "SET LOCAL standard_conforming_strings = on; " in first
         assert first.endswith(str(int(postgres_config.query_timeout * 1000)))
         assert rest[-1] == "SELECT 1"
         assert log[-2:] == [("rollback",), ("close_connection",)]
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("seconds", "milliseconds"), [(120, 2000), (0.0001, 1)])
     async def test_statement_timeout_is_capped_at_the_hard_timeout(
-        self, postgres_config, monkeypatch
+        self, postgres_config, monkeypatch, seconds, milliseconds
     ):
         """A statement the caller will not wait for is ended by the server."""
         log, _ = _fake_connect(monkeypatch)
         connector = PostgreSQLPythonConnector(postgres_config)
-        connector.query_timeout = 120
+        connector.query_timeout = seconds
         connector.hard_timeout = 2
 
         await connector.execute_query("SELECT 1")
 
-        assert _executed(log)[0].endswith("SET LOCAL statement_timeout = 2000")
+        assert _executed(log)[0].endswith(f"SET LOCAL statement_timeout = {milliseconds}")
 
     @pytest.mark.anyio
     async def test_startup_option_is_sent_and_dropped_only_when_rejected(
@@ -172,6 +175,7 @@ class TestTransaction:
         assert len(connects) == 2
         assert connects[0]["options"] == "-c default_transaction_read_only=on"
         assert "options" not in connects[1]
+        assert connects[1]["client_encoding"] == "UTF8"
         assert connects[1]["user"] == postgres_config.username
         assert _executed(log)[0].startswith("SET TRANSACTION READ ONLY")
 

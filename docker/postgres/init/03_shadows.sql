@@ -12,4 +12,20 @@ CREATE OPERATOR public.@@@ (LEFTARG = int, RIGHTARG = int, FUNCTION = public.sha
 CREATE SCHEMA shadow;
 CREATE FUNCTION public.review_helper() RETURNS text LANGUAGE sql AS $$ SELECT 'public' $$;
 CREATE FUNCTION shadow.review_helper() RETURNS text LANGUAGE sql AS $$ SELECT 'shadow' $$;
+-- Functions reachable through field notation, (value).name or alias.name:
+--   field_probe(text)       a plain one-argument function
+--   field_default(text,int) callable with one argument through its default
+--   user_secret(users)      a "computed column" on a table
+--   username(users)         same name as a real column, which must win
+CREATE FUNCTION public.field_probe(text) RETURNS text LANGUAGE sql AS $$ SELECT 'called' $$;
+CREATE FUNCTION public.field_default(text, int DEFAULT 1) RETURNS text LANGUAGE sql AS $$ SELECT 'called' $$;
+CREATE FUNCTION public.user_secret(public.users) RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT 'called' $$;
+CREATE FUNCTION public.username(public.users) RETURNS text LANGUAGE sql AS $$ SELECT 'called' $$;
 ALTER ROLE testuser SET search_path = shadow, public;
+
+-- Harmless computed field, callable by explicit function or field notation.
+CREATE FUNCTION public.review_label(public.users) RETURNS text
+    LANGUAGE sql IMMUTABLE AS $$ SELECT 'reviewed'::text $$;
+
+-- Real columns that happen to share the names of visible routines.
+CREATE VIEW public.review_columns AS SELECT 1 AS review_label, 2 AS md5;
