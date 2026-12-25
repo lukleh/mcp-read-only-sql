@@ -22,9 +22,12 @@ extensions affect the remaining behavior.
   read-only transaction does not.
 - CLI: `psql --single-transaction` opens the transaction. A first `-c` string
   sends `SET TRANSACTION READ ONLY;` and pins `client_encoding`,
-  `standard_conforming_strings` and `statement_timeout`. The sanitized single
-  statement follows in its own `-c` string, because PostgreSQL parses a whole
-  string before running any of it. `psql` always runs with `-v ON_ERROR_STOP=1` and
+  `standard_conforming_strings` and `statement_timeout`. The name check, when the
+  query needs one, and the sanitized single statement each follow in their own
+  `-c` string, because PostgreSQL parses a whole string before running any of
+  it. A refusal by the name check ends `psql` before the statement is sent.
+  `FETCH_COUNT` makes `psql` stream the rows; version 16 and older do so with
+  a cursor in the same transaction. `psql` always runs with `-v ON_ERROR_STOP=1` and
   `PGOPTIONS=-c default_transaction_read_only=on`. Output is read with `-q`
   and `--csv` (tab separator), so stdout carries only the header and the
   rows, fields containing a tab, a quote or a line break are quoted, and no
@@ -174,6 +177,9 @@ fewer settings.
 | INSERT, ALTER mutations, OPTIMIZE, CREATE, DROP, TRUNCATE, access management | Reject before connecting | `test_clickhouse_blocks_commands_before_connecting` and live server subset below |
 | SYSTEM, KILL, SET, USE, BACKUP, RESTORE, CHECK TABLE and unknown commands | Reject before connecting | Command policy tests in `test_security_readonly.py` and `test_clickhouse_sql.py` |
 | Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
+| `generateSerialID` (writes a counter to Keeper) and `logTrace` (writes to the server log), also as quoted names. A backslash in any quoted name is refused, because escapes can disguise a function name | Reject before connecting; `readonly=1` allows both | `test_writing_functions_are_refused_before_connecting`, `test_backslash_in_a_quoted_name_is_refused`, `test_e2e_read_only.py` |
+| DESCRIBE of a table function | Reject before connecting. Servers before 26.3 run `url()` or `remote()` here despite `readonly=1`. Tables and subqueries are accepted, and the server refuses such functions inside a subquery | `test_describing_a_table_function_is_refused`, `test_e2e_read_only.py` |
+| `hasColumnInTable` with a hostname | Reject before connecting; the server connects to that host despite `readonly=1` | `test_remote_column_lookup_is_refused`, `test_e2e_read_only.py` |
 | PARALLEL WITH, SETTINGS clauses at any depth | Reject before connecting | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
 
 The [server permissions reference](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries)

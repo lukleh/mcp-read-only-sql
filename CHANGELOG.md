@@ -7,6 +7,41 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL connections accept `sslmode` and `sslrootcert` with both
+  implementations. The values override libpq's environment and service files,
+  and `verify-full` through an SSH tunnel checks the database's own hostname.
+  Without them nothing changes. An existing `sslmode` or `sslrootcert` key was
+  ignored before and now takes effect; invalid values, combinations libpq would
+  ignore, and use with ClickHouse are refused.
+- `max_result_file_bytes` limits each result file, 256 MiB by default. A larger
+  result stops the query with an error and no file is kept. Raise it for
+  connections that need larger exports. The old `max_result_bytes`, which
+  limited inline results, is still refused.
+
+### Fixed
+
+- The PostgreSQL CLI connector streams results in batches of 1000 rows. `psql`
+  collected the whole result in memory before. `psql` 16 and older still do so
+  for queries that do not start with `SELECT`, such as `WITH`. They read the
+  others through a cursor, which rules out parallel plans: heavy queries ran 1.4
+  to 2.6 times slower in a test with `psql` 16. Use `psql` 17 or newer for those.
+
+### Security
+
+- ClickHouse refuses `generateSerialID`, which advances a counter stored in
+  Keeper, and `logTrace`, which writes to the server log. `readonly=1` allows
+  both.
+- ClickHouse refuses `DESCRIBE` of a table function. Servers before 26.3 ran
+  `url()` or `remote()` there despite `readonly=1`, which could send query data to
+  another server. Describe a table or a subquery instead.
+- ClickHouse refuses `hasColumnInTable` with a hostname, which could send data to
+  another server in the same way.
+- ClickHouse refuses backslashes in quoted identifiers, because escapes can
+  disguise a function name. A column whose name contains a backslash can no
+  longer be queried.
+
 ## [0.10.0] - 2026-12-24
 
 ### Fixed

@@ -1,9 +1,12 @@
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from ..config import Connection, Server
+from ..utils.result_limit import LimitedWriter
 from ..utils.ssh_tunnel_cli import CLISSHTunnel
 from ..utils.timeout_wrapper import with_hard_timeout
 
@@ -36,6 +39,7 @@ class BaseConnector(ABC):
         # Timeouts and limits
         self.query_timeout = connection.query_timeout
         self.connection_timeout = connection.connection_timeout
+        self.max_result_file_bytes = connection.max_result_file_bytes
         if self.ssh_config and self.ssh_config.ssh_timeout:
             self.ssh_timeout = self.ssh_config.ssh_timeout
         else:
@@ -132,6 +136,10 @@ class BaseConnector(ABC):
             f"Available servers: {', '.join(available_hosts)}"
         )
 
+    def _limited(self, write: Callable[[Any], object]) -> LimitedWriter:
+        """Wrap one result's output so it cannot exceed the configured size."""
+        return LimitedWriter(write, self.max_result_file_bytes)
+
     def _resolve_database(self, database: str | None = None) -> str:
         """Resolve and validate database selection for this connection."""
         return self.connection.resolve_database(database)
@@ -208,7 +216,9 @@ class BaseConnector(ABC):
         Subclasses should override this to stream results directly when possible.
         """
         result = await self.execute_query(query, database, server)
-        output_path.write_text(result, encoding="utf-8")
+        self._limited(
+            lambda text: output_path.write_text(text, encoding="utf-8")
+        ).write(result)
 
     async def test_connection(self) -> bool:
         """Test if connection is working"""

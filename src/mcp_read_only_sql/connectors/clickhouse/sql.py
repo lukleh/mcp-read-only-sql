@@ -26,6 +26,22 @@ class _Token:
     value: str
     end: int
     encoded_prefix: int | None = None
+    name: str = ""  # Upper-cased word or quoted identifier
+
+
+def _identifier_name(raw: str) -> str:
+    """Return a quoted name for comparison, refusing any backslash escape.
+
+    ClickHouse has several ways to hide a name in escapes: \\xHH is a letter,
+    \\N is nothing, and it even accepts invalid hex digits.
+    """
+    if "\\" in raw:
+        raise ReadOnlyQueryError(
+            "Backslashes in quoted ClickHouse identifiers are not allowed because "
+            "they can disguise a function name; write the name without escapes and "
+            "double a quote character to include it"
+        )
+    return raw.upper()
 
 
 def _tokens(query: str) -> tuple[list[_Token], bool]:
@@ -72,11 +88,13 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             end = query.find(closing, i + 1)
             if end < 0:
                 raise ReadOnlyQueryError("Unterminated ClickHouse quoted value")
+            name = "" if ch == "‘" else query[i + 1:end].upper()
             i = end + 1
-            tokens.append(_Token("string" if ch == "‘" else "identifier", "", i))
+            tokens.append(_Token("string" if ch == "‘" else "identifier", "", i, name=name))
         elif ch in "'\"`":
             quote = ch
             i += 1
+            start = i
             while i < len(query):
                 if query[i] == "\\":
                     i += 2
@@ -90,7 +108,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                     i += 1
             else:
                 raise ReadOnlyQueryError("Unterminated ClickHouse quoted value")
-            tokens.append(_Token("string" if quote == "'" else "identifier", "", i))
+            name = "" if quote == "'" else _identifier_name(query[start:i - 1])
+            tokens.append(_Token("string" if quote == "'" else "identifier", "", i, name=name))
         elif ch == "$" and (match := _HEREDOC.match(query, i)):
             tag = match.group()
             end = query.find(tag, match.end())
@@ -98,13 +117,15 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                 # An unmatched $tag$ prefix can instead be an identifier.
                 word = _WORD.match(query, i)
                 assert word is not None
-                tokens.append(_Token("word", word.group().upper(), word.end()))
+                name = word.group().upper()
+                tokens.append(_Token("word", name, word.end(), name=name))
                 i = word.end()
             else:
                 tokens.append(_Token("string", "", end + len(tag)))
                 i = end + len(tag)
         elif match := _WORD.match(query, i):
-            tokens.append(_Token("word", match.group().upper(), match.end()))
+            name = match.group().upper()
+            tokens.append(_Token("word", name, match.end(), name=name))
             i = match.end()
         else:
             tokens.append(_Token("symbol", ch, i + 1))
@@ -121,12 +142,69 @@ _EXPLAIN_MODES = {
 }
 
 
+# readonly=1 allows these although they write: a counter in Keeper and the
+# server log.
+_WRITING_FUNCTIONS = {"GENERATESERIALID": "generateSerialID", "LOGTRACE": "logTrace"}
+
+
+def _refuse_described_function(target: list[str]) -> None:
+    """Allow DESCRIBE of a table or subquery, not of a table function.
+
+    Before 26.3 the server runs url(), remote() and the like to find their
+    columns despite readonly=1, and their arguments may contain subqueries.
+    Inside a subquery it refuses them.
+    """
+    if len(target) > 1 and target[0] == "TABLE":
+        target = target[1:]
+    if target[:1] != ["("] and "(" in target:
+        raise ReadOnlyQueryError(
+            "ClickHouse DESCRIBE of a table function is not allowed because it can "
+            "contact other servers; describe a table or a subquery instead"
+        )
+
+
+def _refuse_unsafe_functions(tokens: list[_Token]) -> None:
+    """Refuse functions that write or send data although readonly=1 allows them."""
+    for i, token in enumerate(tokens):
+        if token.name in _WRITING_FUNCTIONS:
+            raise ReadOnlyQueryError(
+                f"ClickHouse function {_WRITING_FUNCTIONS[token.name]} is not allowed "
+                "in read-only mode because it writes on the server"
+            )
+        if token.name == "HASCOLUMNINTABLE" and _argument_count(tokens, i + 1) > 3:
+            # The longer forms connect to the host given in the first argument.
+            raise ReadOnlyQueryError(
+                "ClickHouse hasColumnInTable with a hostname is not allowed in "
+                "read-only mode; use hasColumnInTable(database, table, column)"
+            )
+
+
+def _argument_count(tokens: list[_Token], start: int) -> int:
+    """Count the arguments of the parenthesized list at ``start``, 0 without one."""
+    if start >= len(tokens) or tokens[start].value != "(":
+        return 0
+    depth = 0
+    count = 1
+    for token in tokens[start:]:
+        if token.value in ("(", "[", "{"):
+            depth += 1
+        elif token.value in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                break
+        elif token.value == "," and depth == 1:
+            count += 1
+    return count
+
+
 def _require_read_statement(tokens: list[_Token]) -> None:
     words = [token.value for token in tokens]
     i = 0
     while i < len(words):
         command = words[i]
         if command in _READ_COMMANDS:
+            if command in ("DESCRIBE", "DESC"):
+                _refuse_described_function(words[i + 1:])
             return
         if command == "(":
             i += 1
@@ -302,4 +380,5 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
                 "ClickHouse FORMAT clauses are not allowed; results use TabSeparatedWithNames"
             )
     _refuse_nested_commands(tokens)
+    _refuse_unsafe_functions(tokens)
     return stripped

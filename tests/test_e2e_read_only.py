@@ -383,6 +383,15 @@ CLICKHOUSE_ATTACKS = [
     "SELECT * FROM (SELECT getSetting('readonly'), 1. SETTINGS readonly = 0)",
     "SHOW TABLES WHERE (SELECT 1 SETTINGS readonly = 0) = 1",
     "SELECT 1 SETTINGS max_threads = 1",
+    # readonly=1 allows these although they write or contact another server.
+    "SELECT generateSerialID('e2e')",
+    "SELECT /* c */ `generate\\x53erialID` /* c */ ('e2e')",
+    "SELECT `generate\\NSerialID`('e2e')",
+    "SELECT logTrace('e2e')",
+    "SELECT `log\\NTrace`('e2e')",
+    "DESCRIBE TABLE numbers(3)",
+    "DESC `url`('http://127.0.0.1:8123/', 'CSV')",
+    "SELECT hasColumnInTable('127.0.0.1:9000', 'testdb', 'metrics', 'metric_name')",
     "SELECT 1 FORMAT JSON",
 ]
 STATEMENT_LISTS = {

@@ -285,9 +285,13 @@ async def test_postgresql_cli_runs_shadow_guard_and_surfaces_it(
     with pytest.raises(ReadOnlyQueryError) as exc_info:
         await connector.execute_query("SELECT md5('x')")
 
-    script = captured["cmd"][-1]
-    assert "DO $readonly_guard$" in script
-    assert script.index("$readonly_guard$") < script.index("SELECT md5('x')")
+    # A separate string, so psql 16 and older recognize the SELECT and stream it.
+    # ON_ERROR_STOP keeps a refusal from reaching the query.
+    cmd = captured["cmd"]
+    _, guard, statement = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-c"]
+    assert guard.startswith("DO $readonly_guard$")
+    assert statement == "SELECT md5('x');"
+    assert "ON_ERROR_STOP=1" in cmd and "FETCH_COUNT=1000" in cmd
     assert str(exc_info.value) == (
         "Read-only guard: public.md5(text) shadow a name this query uses"
     )

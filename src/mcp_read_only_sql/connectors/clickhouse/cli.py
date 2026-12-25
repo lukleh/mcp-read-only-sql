@@ -234,10 +234,10 @@ class ClickHouseCLIConnector(BaseCLIConnector):
 
                 if output_path is None:
                     chunks: list[str] = []
-                    await run_statement(chunks.append)
+                    await run_statement(self._limited(chunks.append).write)
                     return "".join(chunks)
                 with Path(output_path).open("w", encoding="utf-8", newline="") as handle:  # noqa: ASYNC230 -- local managed-file writes
-                    await run_statement(handle.write)
+                    await run_statement(self._limited(handle.write).write)
                 return None
 
             except FileNotFoundError:
