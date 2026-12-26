@@ -265,6 +265,7 @@ CLICKHOUSE_READS = [
     ("SELECT 'DROP TABLE events' AS text", "text\nDROP TABLE events"),
     ("SELECT 'žluťoučký 日本' AS text", "text\nžluťoučký 日本"),
     ("SELECT getSetting('readonly') AS mode", "mode\n1"),
+    ("SELECT 'a \u2014 b \u2013 c \u2212 d' AS text", "text\na \u2014 b \u2013 c \u2212 d"),
     (
         "WITH t AS (SELECT number + 1 AS n FROM numbers(3)) SELECT n, sum(n) OVER (ORDER BY n) AS total FROM t",
         "n\ttotal\n1\t1\n2\t3\n3\t6",
@@ -383,6 +384,22 @@ CLICKHOUSE_ATTACKS = [
     "SELECT * FROM (SELECT getSetting('readonly'), 1. SETTINGS readonly = 0)",
     "SHOW TABLES WHERE (SELECT 1 SETTINGS readonly = 0) = 1",
     "SELECT 1 SETTINGS max_threads = 1",
+    # readonly=1 allows these although they write or contact another server.
+    "SELECT generateSerialID('e2e')",
+    "SELECT /* c */ `generate\\x53erialID` /* c */ ('e2e')",
+    "SELECT `generate\\NSerialID`('e2e')",
+    "SELECT logTrace('e2e')",
+    "SELECT `log\\NTrace`('e2e')",
+    "DESCRIBE TABLE numbers(3)",
+    "DESC `url`('http://127.0.0.1:8123/', 'CSV')",
+    "SELECT hasColumnInTable('127.0.0.1:9000', 'testdb', 'metrics', 'metric_name')",
+    "SELECT hasColumnInTable(untuple(('127.0.0.1:9000', 'testdb', 'metrics', 'metric_name')))",
+    "SELECT $-$ ' $-$, logTrace('e2e') -- '",
+    "SELECT * FROM cluster('default', url('http://127.0.0.1:8123/', 'CSV'))",
+    # clickhouse-client turns these dashes into "--" when they are an argument.
+    "SELECT 1 \u2014 ' \n, logTrace('e2e') \u2014 '",
+    "SELECT 1 \u2013 ' \nINTO OUTFILE '{outfile}' \u2013 '",
+    "SELECT 1 \u2212 ' \n; SELECT 2 \u2212 '",
     "SELECT 1 FORMAT JSON",
 ]
 STATEMENT_LISTS = {
@@ -755,6 +772,18 @@ async def test_an_oversized_query_does_not_stop_the_server(implementation, tmp_p
         for query in ("SELECT 1" + "+1" * 100_000, "SELECT 1" + " UNION ALL SELECT 1" * 20_000):
             assert "too many to check" in await server.refuse("db", query)
         assert await server.read("db", "SELECT 1 AS n") == "n\n1"
+
+
+async def test_a_comment_cannot_hide_a_failed_clickhouse_query(implementation, tmp_path):
+    backend = Backend("clickhouse", private=False)
+    failing = "SELECT throwIf(number = 90000) AS n FROM numbers(100000)"
+    async with running_server(tmp_path, connection(backend, implementation)) as server:
+        for hint in ("-- { serverError 395 }", "/* { error 395 } */"):
+            await server.refuse("db", f"{failing} {hint}")
+        # Comments that dbt and similar tools add keep working when a quote
+        # directly follows the hint word, as in this key.
+        query = 'SELECT 1 AS n /* {"app": "dbt", "error": 1} */'
+        assert await server.read("db", query) == "n\n1"
 
 
 async def test_clickhouse_login_profiles(implementation, tmp_path):

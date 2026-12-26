@@ -25,7 +25,7 @@ Successful query results are written to `state_dir/results` with `0600` permissi
 - **PostgreSQL (both implementations)** – Every query is parsed with PostgreSQL's own grammar (`pglast`) before it leaves the server. Only `SELECT`, `EXPLAIN` and `SHOW` shapes are accepted, and explicit calls must pass the function allow-list. This refuses the things a read-only transaction alone does not stop, such as `COPY ... TO PROGRAM`, `DO` blocks, and calls like `pg_terminate_backend()` or `pg_read_file()`. The list can be extended per connection with `allowed_functions`.
 - **PostgreSQL (Python)** – Every statement runs inside one explicit transaction whose first statement is `SET TRANSACTION READ ONLY; SET LOCAL standard_conforming_strings = on; SET LOCAL statement_timeout = ...`, and the connection uses `client_encoding=UTF8`, so the server splits string literals the way the guard did. Nothing is session state, so the guarantees hold behind a transaction pooler such as PgBouncer. Connections also ask for `default_transaction_read_only=on` at startup and fall back without it when a pooler rejects the option. SELECT-shaped statements are read through a server-side cursor in batches.
 - **PostgreSQL (CLI)** – Queries are wrapped in a transaction that issues `SET TRANSACTION READ ONLY;` and pins `client_encoding` and `standard_conforming_strings` in a separate command before the query is parsed. Only a single statement (plus optional trailing semicolon) is forwarded, and all `psql` invocations include `--single-transaction`, `-v ON_ERROR_STOP=1`, and `PGOPTIONS=-c default_transaction_read_only=on` for defence in depth.
-- **ClickHouse (both implementations)** – The client accepts read query forms including `SELECT`, `WITH … SELECT`, `SHOW`, `DESCRIBE`, `EXISTS`, and `EXPLAIN` of reads. It refuses unknown commands, writes, administration, backups, restores, and session changes. It also refuses `PARALLEL WITH` and `SETTINGS` clauses at any depth; `SHOW SETTINGS` and `system.settings` still work. The command check uses tokens so keywords in strings and comments remain data.
+- **ClickHouse (both implementations)** – The client accepts read query forms including `SELECT`, `WITH … SELECT`, `SHOW`, `DESCRIBE`, `EXISTS`, and `EXPLAIN` of reads. It refuses unknown commands, writes, administration, backups, restores, and session changes. It also refuses `PARALLEL WITH` and `SETTINGS` clauses at any depth; `SHOW SETTINGS` and `system.settings` still work. Some calls that `readonly=1` lets through are refused too: `generateSerialID` and `logTrace`, which write on the server, `DESCRIBE` of a table function such as `url()` or `remote()`, `hasColumnInTable`, `viewIfPermitted`, and any function call inside the arguments of `cluster()` or `clusterAllReplicas()` other than `merge`, `numbers` or `view`, which can send data to another server on some versions. Write the cluster name literally and omit the sharding key. A column or alias named `generateSerialID`, `logTrace` or `hasColumnInTable`, in any letter case, cannot be queried. Describe a subquery instead, such as `DESCRIBE (SELECT * FROM numbers(3))`, and query `system.columns` instead of `hasColumnInTable`. Heredoc tags may contain only letters, digits and underscores. The CLI implementation also refuses comments with `clickhouse-client` test hints such as `{ serverError 395 }`, which can make a failed query look complete. A comment is refused when its first `{...}` contains `echo`, `echoOn` or `echoOff` as a word, or `retry`, `error`, `serverError` or `clientError` as a word that no quote follows directly: `{"title": "error rate"}` and `{"echo": 1}` are refused, while `{"app": "dbt", "error": 1}` keeps working. Backslashes in quoted names are refused, because escapes could disguise these functions. The client cannot see such calls inside views or SQL user-defined functions. The command check uses tokens so keywords in strings and comments remain data.
 - **ClickHouse profiles** – Both implementations send `readonly=1` with every user query, even if the settings probe found mode 1 already locked. A profile locked to 0 or 2 is refused. Switch mode-2 logins to a dedicated mode-1 profile. A locked `max_execution_time` is omitted, and the profile is read again before each query until it allows the setting. Failed queries are never retried with weaker settings. Remove backup, restore, administration and unnecessary external-source privileges as well. See [ClickHouse query permissions](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries).
 
 The shared connector base also applies hard timeouts, giving the MCP server deterministic behaviour even if the database misbehaves.
@@ -43,6 +43,17 @@ implementations. An integer-valued float such as `10.0` is normalized to `10`;
 fractions such as `0.5` are rejected rather than truncated by a client. PostgreSQL
 limits this setting to 2,147,483,647 seconds. `query_timeout` may use positive
 fractional seconds for the application deadline. PostgreSQL statement timeouts have a one-millisecond minimum so they cannot round down to disabled.
+
+`psql` 16 and older read `SELECT` results through a cursor, which rules out parallel
+plans and can make heavy queries slower. The server's statement timeout then applies
+to each batch of rows, so it may keep working for up to one more `query_timeout` after
+the call has timed out. Use `psql` 17 or newer to avoid both.
+
+`max_result_file_bytes` limits the size of each result file. It is a positive whole
+number of bytes and defaults to 268435456 (256 MiB). The limit is checked while the
+result is written: a larger result ends the call with an error and no file is
+kept. With `psql` the server may still finish its current step, up to `query_timeout`. It replaces the `max_result_bytes` setting removed in 0.2.1, which limited
+results returned inline and is still refused.
 
 ClickHouse queries must omit explicit output `FORMAT` clauses, including on
 `SHOW` and `EXPLAIN`; the connector selects the managed TSV format. Unsupported
@@ -98,7 +109,7 @@ and the tests that exercise them.
 - **Multi-database support** - PostgreSQL and ClickHouse
 - **Dual implementations** - Choose between Python (database drivers in the package) or CLI (uses `psql`/`clickhouse-client`)
 - **SSH tunnel support** - Tunnels go through the system `ssh` for both implementations: key authentication, password authentication with `sshpass`, agent-loaded identities and host certificates, and `ssh`'s own host-key verification
-- **Security built-in** - Timeouts, managed result files, session controls
+- **Security built-in** - Timeouts, result size limit, managed result files, session controls
 - **DBeaver import** - Import existing connections easily
 
 ## Prerequisites
@@ -418,12 +429,12 @@ CSV parser rather than splitting it into physical lines.
 | **Protocol** | Native PostgreSQL | Native PostgreSQL | Native ClickHouse | HTTP/HTTPS |
 | **Default Port** | 5432 | 5432 | 9000 | 8123 |
 | **Supported Ports** | Any PostgreSQL port | Any PostgreSQL port | 9000, 9440 (native + TLS) | 8123 (HTTP), 8443 (HTTPS) |
-| **TLS/SSL Support** | ✅ Yes | ✅ Yes | ✅ Yes (--secure for 9440) | ✅ Yes (HTTPS on 8443) |
+| **TLS/SSL Support** | ✅ Yes (`sslmode`) | ✅ Yes (`sslmode`) | ✅ Yes (--secure for 9440) | ✅ Yes (HTTPS on 8443) |
 | **Read-Only Method** | `SET TRANSACTION READ ONLY` | `SET TRANSACTION READ ONLY` | `--readonly=1` flag | `readonly=1` setting |
 | **SSH Key Auth** | ✅ Yes | ✅ Yes | ✅ Yes | ✅ Yes |
 | **SSH Password Auth** | ✅ Yes (requires `sshpass`) | ✅ Yes (requires `sshpass`) | ✅ Yes (requires `sshpass`) | ✅ Yes (requires `sshpass`) |
 | **Timeout Control** | ✅ Via SQL | ✅ Driver-level | ✅ CLI flags | ✅ Driver-level |
-| **Result Streaming** | ✅ Yes | ✅ Yes (server-side cursor, 1000 rows per fetch) | ✅ Yes | ✅ Yes |
+| **Result Streaming** | ✅ Yes (1000 rows at a time; `psql` 16 and older only for queries that start with `SELECT`) | ✅ Yes (server-side cursor, 1000 rows per fetch) | ✅ Yes | ✅ Yes |
 | **Binary Required** | `psql` (+ `ssh` for tunnels) | `ssh` for tunnels | `clickhouse-client` (+ `ssh` for tunnels) | `ssh` for tunnels |
 
 ### ClickHouse Port Compatibility
@@ -490,6 +501,29 @@ Example HAProxy configuration:
   implementation: python  # Use Python for HTTP protocol
   # ... other settings
 ```
+
+### PostgreSQL TLS
+
+Set `sslmode` to one of libpq's modes: `disable`, `allow`, `prefer`, `require`,
+`verify-ca` or `verify-full`. Both implementations use it.
+
+```yaml
+- connection_name: analytics
+  type: postgresql
+  servers:
+    - "db.example.com:5432"
+  db: analytics
+  username: analyst
+  password: change_me
+  sslmode: verify-full
+  sslrootcert: ~/certs/company-ca.crt
+```
+
+- Without `sslmode`, libpq decides: `PGSSLMODE` or a service file if set, otherwise `prefer`, which falls back to an unencrypted connection. Only `verify-ca` and `verify-full` protect against somebody intercepting the connection; `verify-full` also checks the hostname.
+- A configured value overrides the environment and service files. `require`, `verify-ca` and `verify-full` also turn off GSSAPI encryption, because libpq would use it in place of TLS.
+- `sslrootcert` is a CA file, or `system` for the system's trusted roots (needs `verify-full`, `implementation: cli` and `psql` 16 or newer; the Python driver cannot find the system's roots, so give it a file such as `/etc/ssl/cert.pem`). It requires `verify-ca` or `verify-full`, because libpq may ignore it in other modes. Without it libpq uses `PGSSLROOTCERT` or `~/.postgresql/root.crt`.
+- Through an SSH tunnel, `verify-full` checks the certificate against the hostname in `servers`, not the local end of the tunnel.
+- Both settings are refused for ClickHouse, where the port selects TLS.
 
 ### Multiple Servers
 When multiple servers are specified in a connection's configuration, the system currently uses only the first server in the list. Load balancing across servers is not implemented.

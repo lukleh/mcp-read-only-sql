@@ -11,6 +11,7 @@ from psycopg2 import errors as psycopg_errors
 from psycopg2 import extensions as psycopg_extensions
 
 from ...errors import ConnectorError
+from ...utils.result_limit import LimitedWriter
 from ...utils.sql_guard import (
     SHADOW_GUARD_PREFIX,
     ReadOnlyQueryError,
@@ -20,6 +21,7 @@ from ...utils.sql_guard import (
 )
 from ...utils.tsv_formatter import format_tsv_line, write_tsv_text_line
 from ..base import BaseConnector
+from .tls import libpq_tls_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,9 @@ class PostgreSQLPythonConnector(BaseConnector):
                 worker_args = [host, port, db_name, sanitized_query]
                 if output_path is not None:
                     worker_args.append(output_path)
+                tls_parameters = libpq_tls_parameters(
+                    self.connection, selected_server.host, tunnelled=bool(local_port)
+                )
                 cancellation = _QueryCancellation()
                 job = functools.partial(
                     worker,
@@ -143,6 +148,7 @@ class PostgreSQLPythonConnector(BaseConnector):
                     shadow_query=shadow_query,
                     streams=streams,
                     cancellation=cancellation,
+                    tls_parameters=tls_parameters,
                 )
 
                 future = loop.run_in_executor(None, job)
@@ -197,7 +203,13 @@ class PostgreSQLPythonConnector(BaseConnector):
                 self.connection_timeout,
             )
 
-    def _connect(self, host: str, port: int, database: str):
+    def _connect(
+        self,
+        host: str,
+        port: int,
+        database: str,
+        tls_parameters: dict[str, str] | None = None,
+    ):
         """Open the connection, without the startup option if the server rejects it."""
         kwargs: dict[str, object] = {
             "host": host,
@@ -210,6 +222,7 @@ class PostgreSQLPythonConnector(BaseConnector):
             # encoding that cannot represent it, or that Python does not know.
             "client_encoding": "UTF8",
             "options": _STARTUP_OPTIONS,
+            **(tls_parameters or {}),
         }
         try:
             return psycopg2.connect(**kwargs)
@@ -231,6 +244,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         database: str,
         shadow_query: str | None,
         cancellation: _QueryCancellation | None = None,
+        tls_parameters: dict[str, str] | None = None,
     ):
         """One transaction, read-only and time-limited before anything else runs.
 
@@ -244,7 +258,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
         if cancellation is not None:
             cancellation.check()
-        conn = self._connect(host, port, database)
+        conn = self._connect(host, port, database, tls_parameters)
         try:
             if cancellation is not None:
                 cancellation.check()
@@ -327,6 +341,19 @@ class PostgreSQLPythonConnector(BaseConnector):
         finally:
             cursor.close()
 
+    @staticmethod
+    def _write_rows(output: LimitedWriter, columns: list, rows: Iterator[list]) -> None:
+        """Write the header and every row, without a trailing newline."""
+        wrote_content = False
+        if columns:
+            wrote_content = write_tsv_text_line(
+                output, format_tsv_line(columns), wrote_content
+            )
+        for row in rows:
+            wrote_content = write_tsv_text_line(
+                output, format_tsv_line(row), wrote_content
+            )
+
     def _execute_sync_query(
         self,
         host: str,
@@ -338,6 +365,7 @@ class PostgreSQLPythonConnector(BaseConnector):
         shadow_query: str | None = None,
         streams: bool = True,
         cancellation: _QueryCancellation | None = None,
+        tls_parameters: dict[str, str] | None = None,
     ) -> str:
         """Execute query synchronously and return TSV output."""
         if output_path is not None:
@@ -350,17 +378,18 @@ class PostgreSQLPythonConnector(BaseConnector):
                 shadow_query=shadow_query,
                 streams=streams,
                 cancellation=cancellation,
+                tls_parameters=tls_parameters,
             )
             return ""
 
         with self._read_only_transaction(
-            host, port, database, shadow_query, cancellation
+            host, port, database, shadow_query, cancellation, tls_parameters
         ) as conn:
             rows = self._rows(conn, query, streams, cancellation)
             columns = next(rows)
-            lines = [format_tsv_line(columns)] if columns else []
-            lines.extend(format_tsv_line(row) for row in rows)
-            return "\n".join(lines)
+            chunks: list[str] = []
+            self._write_rows(self._limited(chunks.append), columns, rows)
+            return "".join(chunks)
 
     def _execute_sync_query_to_file(
         self,
@@ -373,22 +402,15 @@ class PostgreSQLPythonConnector(BaseConnector):
         shadow_query: str | None = None,
         streams: bool = True,
         cancellation: _QueryCancellation | None = None,
+        tls_parameters: dict[str, str] | None = None,
     ) -> None:
         """Execute query synchronously and stream TSV output to a file."""
         with self._read_only_transaction(
-            host, port, database, shadow_query, cancellation
+            host, port, database, shadow_query, cancellation, tls_parameters
         ) as conn:
             rows = self._rows(conn, query, streams, cancellation)
             columns = next(rows)
-            wrote_content = False
             if cancellation is not None:
                 cancellation.check()
             with Path(output_path).open("w", encoding="utf-8", newline="") as handle:
-                if columns:
-                    wrote_content = write_tsv_text_line(
-                        handle, format_tsv_line(columns), wrote_content
-                    )
-                for row in rows:
-                    wrote_content = write_tsv_text_line(
-                        handle, format_tsv_line(row), wrote_content
-                    )
+                self._write_rows(self._limited(handle.write), columns, rows)

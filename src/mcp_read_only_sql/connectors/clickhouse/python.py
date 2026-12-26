@@ -18,7 +18,7 @@ from urllib3.exceptions import HTTPError, ReadTimeoutError
 from ...config import Connection
 from ...errors import ConnectorError
 from ...utils.ssh_tunnel_cli import CLISSHTunnel
-from ...utils.tsv_formatter import format_tsv_line
+from ...utils.tsv_formatter import format_tsv_line, write_tsv_text_line
 from ..base import BaseConnector
 from .settings import PROBE_QUERY, decide_client_settings, refuses_sent_setting
 from .sql import is_explain_ast, sanitize_clickhouse_read_only_sql
@@ -432,10 +432,16 @@ class ClickHousePythonConnector(BaseConnector):
             if cancellation is not None:
                 cancellation.check()
 
+            chunks: list[str] = []
+            output = self._limited(chunks.append)
+
             # Execute query and get result
             try:
                 if _use_ast_header(client, query):
-                    return client.raw_query(query, settings=settings).decode("utf-8").removesuffix("\n")
+                    output.write(
+                        client.raw_query(query, settings=settings).decode("utf-8").removesuffix("\n")
+                    )
+                    return "".join(chunks)
                 result = client.query(
                     query, column_oriented=False, settings=settings or None
                 )
@@ -452,10 +458,12 @@ class ClickHousePythonConnector(BaseConnector):
             )
             data = result.result_rows if hasattr(result, "result_rows") else []
 
-            lines = []
+            wrote_content = False
 
             if columns:
-                lines.append(format_tsv_line(columns))
+                wrote_content = write_tsv_text_line(
+                    output, format_tsv_line(columns), wrote_content
+                )
 
             for row in data:
                 if cancellation is not None:
@@ -473,9 +481,11 @@ class ClickHousePythonConnector(BaseConnector):
                     else:
                         values = values[: len(columns)]
 
-                lines.append(format_tsv_line(values))
+                wrote_content = write_tsv_text_line(
+                    output, format_tsv_line(values), wrote_content
+                )
 
-            return "\n".join(lines)
+            return "".join(chunks)
         finally:
             if client:
                 client.close()
@@ -526,6 +536,7 @@ class ClickHousePythonConnector(BaseConnector):
             handle = output_handle
             if handle is None:
                 handle = _open_result_output(output_path)
+            output = self._limited(handle.write)
             with closing(handle), closing(raw_stream) as stream:
                 while True:
                     if cancellation is not None:
@@ -544,7 +555,7 @@ class ClickHousePythonConnector(BaseConnector):
                         chunk = chunk.encode("utf-8")
                     if cancellation is not None:
                         cancellation.check()
-                    handle.write(chunk)
+                    output.write(chunk)
         finally:
             if client:
                 client.close()

@@ -4,6 +4,8 @@
 # ~/.config/lukleh/mcp-read-only-sql/connections.yaml
 # connection_timeout requires positive whole seconds (10 or 10.0, not 0.5).
 # query_timeout may use positive fractional seconds for the application deadline.
+# max_result_file_bytes limits each result file (default 268435456, 256 MiB). A
+# larger result ends with an error and no file is kept.
 
 # ============================================================================
 # BASIC CONNECTIONS
@@ -29,6 +31,23 @@
   db: events
   username: analyst
   password: change_me
+
+# ============================================================================
+# TLS (PostgreSQL only)
+# ============================================================================
+
+# Without sslmode, libpq's own settings apply (PGSSLMODE, a service file, or
+# "prefer", which falls back to an unencrypted connection).
+- connection_name: postgres_verified_tls
+  description: PostgreSQL with a verified server certificate
+  type: postgresql
+  servers:
+    - "db.example.com:5432"
+  db: analytics
+  username: analyst
+  password: change_me
+  sslmode: verify-full  # disable, allow, prefer, require, verify-ca or verify-full
+  sslrootcert: ~/.postgresql/root.crt  # Default; or "system" (cli only, psql 16+)
 
 # ============================================================================
 # MULTI-DATABASE ACCESS (ALLOWLIST)
@@ -189,6 +208,7 @@
   password: change_me
   query_timeout: 60           # 1 minute for complex queries
   connection_timeout: 10      # 10 seconds to connect
+  max_result_file_bytes: 52428800  # 50 MiB per result file
 
 # Very strict limits for public/untrusted queries
 - connection_name: public_readonly
@@ -286,7 +306,7 @@
 # ============================================================================
 # 1. Default implementation is 'cli' if not specified
 # 2. Default ports: PostgreSQL=5432, ClickHouse=9000 (native protocol)
-# 3. Query and connection timeouts are configurable per connection
+# 3. Query and connection timeouts and the result size limit are configurable per connection
 # 4. Successful query results are written to ~/.local/state/lukleh/mcp-read-only-sql/results/
 # 5. Use 'db' for a single allowed database, or 'allowed_databases' + 'default_database' for multiple
 # 6. Multiple servers: Currently always uses first server (no load balancing/failover)

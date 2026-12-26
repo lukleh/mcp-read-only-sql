@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from ...utils.sql_guard import ReadOnlyQueryError
 from ...utils.ssh_tunnel_cli import CLISSHTunnel
 from ..base_cli import BaseCLIConnector
 from .settings import PROBE_QUERY, decide_client_settings, refuses_sent_setting
-from .sql import sanitize_clickhouse_read_only_sql
+from .sql import refuse_client_hints, sanitize_clickhouse_read_only_sql
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
     ) -> str | None:
         """Run clickhouse-client and optionally stream output to a managed file."""
         sanitized_query = sanitize_clickhouse_read_only_sql(query)
+        refuse_client_hints(sanitized_query)
         selected_server = self._select_server(server)
 
         async with self._get_ssh_tunnel(server) as local_port:
@@ -142,9 +144,9 @@ class ClickHouseCLIConnector(BaseCLIConnector):
             env = os.environ.copy()
 
             def build_command(
-                statement: str,
+                query_file: str,
                 settings: dict[str, object],
-                fmt: str = "TabSeparatedWithNames",
+                fmt: str,
             ) -> list[str]:
                 cmd = [binary]
                 if selected_server.port in (8443, 9440):
@@ -167,8 +169,8 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                     str(self.connection_timeout),  # Connection timeout
                     "--format",
                     fmt,  # TSV, with a header line for statement output
-                    "--query",
-                    statement,
+                    "--queries-file",
+                    query_file,
                 ]
                 # Server-side read-only mode and query timeout, omitting only a locked timeout
                 for name, value in settings.items():
@@ -177,15 +179,28 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                     cmd.append("--ask-password")
                 return cmd
 
-            async def run_client(cmd: list[str], emit: Callable[[str], object]) -> None:
-                result = await stream_cli_process(
-                    cmd,
-                    env=env,
-                    timeout=self.query_timeout,
-                    label="clickhouse-client",
-                    emit=emit,
-                    stdin_data=f"{self.password}\n".encode() if self.password else None,
-                )
+            async def run_client(
+                statement: str,
+                settings: dict[str, object],
+                emit: Callable[[str], object],
+                fmt: str = "TabSeparatedWithNames",
+            ) -> None:
+                # The client turns long dashes in its arguments into "--", which
+                # changes data and can start a comment the guard did not see. A
+                # file, readable only by this user, reaches the server unchanged.
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", newline="", suffix=".sql"
+                ) as query_file:
+                    query_file.write(statement)
+                    query_file.flush()
+                    result = await stream_cli_process(
+                        build_command(query_file.name, settings, fmt),
+                        env=env,
+                        timeout=self.query_timeout,
+                        label="clickhouse-client",
+                        emit=emit,
+                        stdin_data=f"{self.password}\n".encode() if self.password else None,
+                    )
                 if result.returncode not in (0, None):
                     error_msg = (
                         _PASSWORD_PROMPT.sub("", result.stderr.decode()).strip()
@@ -204,7 +219,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
 
             async def read_probe() -> list[list[str]]:
                 chunks: list[str] = []
-                await run_client(build_command(PROBE_QUERY, {}, fmt="TabSeparated"), chunks.append)
+                await run_client(PROBE_QUERY, {}, chunks.append, fmt="TabSeparated")
                 return [line.split("\t") for line in "".join(chunks).splitlines()]
 
             server_key = (selected_server.host, selected_server.port)
@@ -217,11 +232,10 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                     # it out causes no error that would tell us.
                     if "max_execution_time" in settings:
                         self._decided_settings[server_key] = settings
-                cmd = build_command(sanitized_query, settings)
 
                 async def run_statement(emit_line: Callable[[str], object]) -> None:
                     try:
-                        await run_client(cmd, emit_line)
+                        await run_client(sanitized_query, settings, emit_line)
                     except ConnectorError as exc:
                         if refuses_sent_setting(settings, str(exc)):
                             # The server refuses a setting system.settings
@@ -234,10 +248,10 @@ class ClickHouseCLIConnector(BaseCLIConnector):
 
                 if output_path is None:
                     chunks: list[str] = []
-                    await run_statement(chunks.append)
+                    await run_statement(self._limited(chunks.append).write)
                     return "".join(chunks)
                 with Path(output_path).open("w", encoding="utf-8", newline="") as handle:  # noqa: ASYNC230 -- local managed-file writes
-                    await run_statement(handle.write)
+                    await run_statement(self._limited(handle.write).write)
                 return None
 
             except FileNotFoundError:

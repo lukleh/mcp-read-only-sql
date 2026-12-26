@@ -10,6 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_read_only_sql.connectors.clickhouse.cli import ClickHouseCLIConnector
 from mcp_read_only_sql.connectors.clickhouse.python import ClickHousePythonConnector
 from mcp_read_only_sql.connectors.clickhouse.sql import (
+    refuse_client_hints,
     sanitize_clickhouse_read_only_sql,
 )
 from mcp_read_only_sql.utils.sql_guard import ReadOnlyQueryError
@@ -480,3 +481,188 @@ def test_settings_clause_is_refused(query):
 ])
 def test_settings_parallel_and_crlf_reads_are_preserved(query):
     assert sanitize_clickhouse_read_only_sql(query) == query.strip()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("connector_class", [ClickHouseCLIConnector, ClickHousePythonConnector])
+@pytest.mark.parametrize("query", [
+    "SELECT generateSerialID('s')",
+    "SELECT GENERATESERIALID('s')",
+    "SELECT generateSerialID /* c */ -- c\n ('s')",
+    "SELECT `generateSerialID`('s')",
+    "SELECT \"generateSerialID\"('s')",
+    "SELECT “generateSerialID”('s')",
+    "SELECT * FROM t WHERE x IN (SELECT generateSerialID('s'))",
+    "WITH generateSerialID('s') AS n SELECT n",
+    "EXPLAIN SELECT generateSerialID('s')",
+    "DESCRIBE (SELECT generateSerialID('s'))",
+    "SELECT * APPLY generateSerialID FROM t",
+    "SELECT logTrace('message')",
+])
+async def test_writing_functions_are_refused_before_connecting(
+    connector_class, query, clickhouse_config, monkeypatch
+):
+    connector = connector_class(clickhouse_config)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("rejected queries must not connect")
+
+    monkeypatch.setattr(connector, "_get_ssh_tunnel", unexpected)
+    with pytest.raises(ReadOnlyQueryError, match="writes on the server"):
+        await connector.execute_query(query)
+
+
+@pytest.mark.parametrize("query", [
+    "DESCRIBE TABLE url('http://h/', 'CSV')",
+    "DESCRIBE url('http://h/', 'CSV')",
+    "desc /* c */ table -- c\n url /* c */ ('http://h/')",
+    "DESC `url`('http://h/')",
+    "DESCRIBE TABLE “url”('http://h/')",
+    "DESCRIBE remote('h', 'd', 't')",
+    "DESCRIBE TABLE s3('http://h/')",
+    "DESCRIBE TABLE FUNCTION url('http://h/')",
+    "DESCRIBE TABLE view(SELECT 1)",
+    "(DESCRIBE TABLE url('http://h/'))",
+    "EXPLAIN DESCRIBE TABLE url('http://h/')",
+])
+def test_describing_a_table_function_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="DESCRIBE of a table function"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT hasColumnInTable('h', 'd', 't', 'c')",
+    "SELECT hasColumnInTable('h', 'u', 'p', 'd', 't', 'c')",
+    "SELECT `hasColumnInTable` /* c */ ('h', (SELECT any(x) FROM t), 'd', 't', 'c')",
+    # The number of arguments is not visible in these.
+    "SELECT hasColumnInTable()('h', 'd', 't', 'c')",
+    "SELECT hasColumnInTable(untuple(('h', 'd', 't', 'c')))",
+    "WITH ('h', 'd', 't', 'c') AS z SELECT hasColumnInTable(z.*)",
+    "SELECT hasColumnInTable('d', 't', 'c')",
+])
+def test_remote_column_lookup_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="hasColumnInTable is not allowed"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("tag", ["$-$", "$a b$", "$\u00e9$", "$'$", "$\n$"])
+@pytest.mark.parametrize("hidden", [
+    "SELECT {tag} ' {tag}, logTrace('m') -- '",
+    "SELECT * FROM (SELECT {tag} ' {tag} AS a, 1 AS r SETTINGS readonly = 0) -- '",
+])
+def test_heredoc_tag_only_older_servers_accept_is_refused(tag, hidden):
+    with pytest.raises(ReadOnlyQueryError, match="heredoc tags"):
+        sanitize_clickhouse_read_only_sql(hidden.format(tag=tag))
+
+
+def test_heredoc_after_a_number_is_refused():
+    with pytest.raises(ReadOnlyQueryError, match="Separate a number"):
+        sanitize_clickhouse_read_only_sql("SELECT 1$$ ' $$, logTrace('m') -- '")
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM cluster('c', url('http://h/', 'CSV'))",
+    "SELECT * FROM `cluster`('c', `url`('http://h/', 'CSV'))",
+    "SELECT * FROM clusterAllReplicas('c', (remote('h', 'd', 't')))",
+    "SELECT * FROM cluster('c', merge('d', 't'), url('http://h/'))",
+    "SELECT * FROM viewIfPermitted(SELECT 1 a ELSE url('http://h/', 'CSV'))",
+    "SELECT * FROM cluster('c', db.t, rand())",
+])
+def test_table_function_older_servers_run_inside_another_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="viewIfPermitted, and any function call"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("query", [
+    # ClickHouse reads all of these as generateSerialID, logTrace or a remote
+    # hasColumnInTable: \N is nothing, and "\x7Z" wraps around to "o".
+    r"SELECT `generate\x53erialID`('s')",
+    r"SELECT `generate\NSerialID`('s')",
+    r'SELECT "generate\NSerialID"(\'s\')',
+    r"SELECT `l\x7ZgTrace`('message')",
+    r"SELECT * APPLY `log\NTrace` FROM t",
+    r"SELECT `hasColumnIn\NTable`('h', 'd', 't', 'c')",
+    # Refused without working out what the name would be.
+    r"SELECT `a\\b` FROM t",
+])
+def test_backslash_in_a_quoted_name_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="Backslashes in quoted"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+def test_backslash_in_a_string_and_doubled_quote_in_a_name_are_allowed():
+    query = r"SELECT `a``b`, 'generate\NSerialID' FROM t WHERE x LIKE '100\%'"
+    assert sanitize_clickhouse_read_only_sql(query) == query
+
+
+@pytest.mark.parametrize("query", [
+    "DESCRIBE TABLE t", "DESC t", "DESCRIBE db.t", "DESCRIBE TABLE `db`.`t(1)`",
+    "DESCRIBE table", "DESCRIBE TABLE t -- url(1)",
+    "DESCRIBE (SELECT max(x) FROM t)", "DESCRIBE TABLE (SELECT * FROM numbers(3))",
+    "SELECT x FROM t ORDER BY x DESC LIMIT (1)",
+    "SELECT 'hasColumnInTable(1)'",
+    "SELECT $tag$ it's $tag$, $$ ' $$, $x FROM t WHERE a = '$-$' AND b = '$-$'",
+    "SELECT count() FROM cluster('c', db.t)",
+    "SELECT max(x) FROM clusterAllReplicas('c', 'db', 't')",
+    "SELECT * FROM clusterAllReplicas('c', merge(currentDatabase(), '^t'))",
+    "SELECT * FROM cluster('c', view(SELECT max(x) FROM t))",
+    "SELECT cluster, max(x) FROM system.clusters GROUP BY cluster",
+    "SELECT 'generateSerialID(1)', $x$logTrace('m')$x$ -- generateSerialID(1)",
+])
+def test_similar_reads_are_still_allowed(query):
+    assert sanitize_clickhouse_read_only_sql(query) == query
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", [
+    "SELECT 1 -- { serverError 395 }",
+    "SELECT 1 -- note {serverError TIMEOUT_EXCEEDED}",
+    "SELECT /* x { error 395 } */ 1",
+    "SELECT 1 # { clientError 62 }",
+    "-- { echoOn }\nSELECT 1",
+    "SELECT 1 /* { echo } */",
+    "SELECT 1 -- { retry 3 until serverError 60 }",
+    "SELECT 1 /* a /* { serverError 1 } */ */",
+    # The client ignores these three, but they are refused too: only a quote
+    # directly after retry, error, serverError or clientError lets a word pass.
+    'SELECT 1 /* {"title": "error rate by host"} */',
+    'SELECT 1 /* {"cmd": "echo hi"} */',
+    'SELECT 1 /* {"echo": 1} */',
+    # The client reads this one as an echo hint.
+    'SELECT 1 /* { echo"" } */',
+])
+async def test_client_test_hints_are_refused(query, clickhouse_config, monkeypatch):
+    connector = ClickHouseCLIConnector(clickhouse_config)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("rejected queries must not connect")
+
+    monkeypatch.setattr(connector, "_get_ssh_tunnel", unexpected)
+    with pytest.raises(ReadOnlyQueryError, match="test hints.*no quote follows directly"):
+        await connector.execute_query(query)
+
+
+@pytest.mark.parametrize("query", [
+    'SELECT 1 /* {"app": "dbt", "node_id": "model.x"} */',
+    'SELECT 1 /* {"error": 1, "retry": 2} */',
+    "SELECT 1 -- error in the last run, see serverError",
+    "SELECT '-- { serverError 395 }', `{ echoOn }` FROM t",
+    "SELECT {error:UInt8} AS x",
+])
+def test_other_comments_and_text_are_not_hints(query):
+    refuse_client_hints(query)
+
+
+@pytest.mark.parametrize("query", [
+    'SELECT 1 -- { error"" 395 }',
+    "SELECT 1 -- { serverError'' 395 }",
+])
+def test_quoted_hint_words_pass_the_guard_and_fail_in_the_client(query):
+    """Pin that a hint word directly followed by a quote is not refused here.
+
+    The guard lets it pass so that JSON keys such as {"error": 1} work. The
+    client still reads these two as hints, but it cannot parse a quoted error
+    code and fails with "Could not parse error code" whether or not the query
+    succeeded (checked with clickhouse-client 25.9), so no failure is hidden.
+    """
+    refuse_client_hints(query)

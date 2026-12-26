@@ -10,6 +10,10 @@ from typing import Any, Optional
 DEFAULT_IMPLEMENTATION = "cli"
 DEFAULT_QUERY_TIMEOUT = 120
 DEFAULT_CONNECTION_TIMEOUT = 10
+DEFAULT_MAX_RESULT_FILE_BYTES = 256 * 1024 * 1024
+# libpq sslmode values, and the ones that never fall back to plaintext
+SSLMODE_VALUES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+ENCRYPTED_SSLMODES = ("require", "verify-ca", "verify-full")
 # OpenSSH StrictHostKeyChecking values accepted for ssh_tunnel.host_key_checking
 HOST_KEY_CHECKING_VALUES = ("yes", "accept-new", "no")
 DEFAULT_HOST_KEY_CHECKING = "yes"
@@ -77,6 +81,62 @@ def _normalize_function_list(value: Any, db_type: str) -> list[str]:
         if name not in cleaned:
             cleaned.append(name)
     return cleaned
+
+
+def _normalize_max_result_file_bytes(value: Any) -> int:
+    """Validate the size limit of one result file."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            "Field 'max_result_file_bytes' must be a positive whole number of bytes"
+        )
+    return value
+
+
+def _normalize_tls(
+    config: dict[str, Any], db_type: str, implementation: str, servers: "list[Server]"
+) -> tuple[str | None, str | None]:
+    """Validate ``sslmode`` and ``sslrootcert``, refusing any libpq would ignore."""
+    for field in ("sslmode", "sslrootcert"):
+        if field in config and db_type != "postgresql":
+            raise ValueError(f"'{field}' is only supported for postgresql")
+
+    sslmode = None
+    if "sslmode" in config:
+        sslmode = config["sslmode"]
+        if not isinstance(sslmode, str) or sslmode not in SSLMODE_VALUES:
+            raise ValueError(
+                "Field 'sslmode' must be one of " + ", ".join(SSLMODE_VALUES)
+            )
+        if sslmode in ENCRYPTED_SSLMODES and any(
+            server.host.startswith(("/", "@")) for server in servers
+        ):
+            raise ValueError(
+                f"sslmode '{sslmode}' cannot be used with a Unix socket; "
+                "libpq does not encrypt socket connections"
+            )
+
+    sslrootcert = None
+    if "sslrootcert" in config:
+        sslrootcert = config["sslrootcert"]
+        if not isinstance(sslrootcert, str) or not sslrootcert.strip():
+            raise ValueError("Field 'sslrootcert' must be a non-empty path or 'system'")
+        # Weaker modes skip verification, "require" does so when the file is missing.
+        if sslmode not in ("verify-ca", "verify-full"):
+            raise ValueError("'sslrootcert' requires sslmode 'verify-ca' or 'verify-full'")
+        if sslrootcert == "system":
+            if sslmode != "verify-full":
+                raise ValueError("sslrootcert 'system' requires sslmode 'verify-full'")
+            if implementation == "python":
+                # Its bundled OpenSSL looks for the roots under /tmp, where they
+                # are missing and any local user could supply them.
+                raise ValueError(
+                    "sslrootcert 'system' requires implementation 'cli'; for 'python' "
+                    "give the path of a CA file, such as /etc/ssl/cert.pem or "
+                    "/etc/ssl/certs/ca-certificates.crt"
+                )
+        else:
+            sslrootcert = os.path.expanduser(sslrootcert)
+    return sslmode, sslrootcert
 
 
 @dataclass
@@ -333,7 +393,8 @@ class Connection:
             )
         if "max_result_bytes" in config:
             raise ValueError(
-                "Field 'max_result_bytes' is no longer supported; successful query results are now written to managed files"
+                "Field 'max_result_bytes' is no longer supported; successful query results are now written to managed files. "
+                "Use 'max_result_file_bytes' to limit the size of a result file"
             )
 
         password = config.get("password", "")
@@ -416,6 +477,12 @@ class Connection:
         self._connection_timeout = _normalize_connection_timeout(
             config.get("connection_timeout", DEFAULT_CONNECTION_TIMEOUT),
             db_type,
+        )
+        self._max_result_file_bytes = _normalize_max_result_file_bytes(
+            config.get("max_result_file_bytes", DEFAULT_MAX_RESULT_FILE_BYTES)
+        )
+        self._sslmode, self._sslrootcert = _normalize_tls(
+            config, db_type, implementation, servers
         )
         description = config.get("description")
         if description is None:
@@ -506,6 +573,21 @@ class Connection:
     def connection_timeout(self) -> float:
         """Connection timeout in seconds"""
         return self._connection_timeout
+
+    @property
+    def max_result_file_bytes(self) -> int:
+        """Largest result file a query may produce, in bytes"""
+        return self._max_result_file_bytes
+
+    @property
+    def sslmode(self) -> str | None:
+        """PostgreSQL sslmode (None leaves it to libpq's environment and default)"""
+        return self._sslmode
+
+    @property
+    def sslrootcert(self) -> str | None:
+        """PostgreSQL CA file, or 'system' (None leaves it to libpq)"""
+        return self._sslrootcert
 
     @property
     def description(self) -> str:

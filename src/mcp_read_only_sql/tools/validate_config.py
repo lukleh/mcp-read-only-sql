@@ -28,6 +28,8 @@ def validate_config(config_path: str | Path) -> bool:
                 infos.append("ℹ️  Database password is configured in connections.yaml")
             else:
                 warnings.append("Password is empty / not set")
+            if conn.sslrootcert not in (None, "system") and not Path(conn.sslrootcert).is_file():
+                errors.append(f"sslrootcert file not found: {conn.sslrootcert}")
             if conn.db_type == "clickhouse":
                 conversions = {8123: 9000, 8443: 9440} if conn.implementation == "cli" else {9000: 8123, 9440: 8443}
                 for index, server in enumerate(conn.servers, 1):

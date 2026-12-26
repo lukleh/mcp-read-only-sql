@@ -26,10 +26,35 @@ class _Token:
     value: str
     end: int
     encoded_prefix: int | None = None
+    name: str = ""  # Upper-cased word or quoted identifier
 
 
-def _tokens(query: str) -> tuple[list[_Token], bool]:
-    """Tokenize ClickHouse quoting, heredocs, and nested/line comments."""
+def _identifier_name(raw: str) -> str:
+    """Return a quoted name for comparison, refusing any backslash escape.
+
+    ClickHouse has several ways to hide a name in escapes: \\xHH is a letter,
+    \\N is nothing, and it even accepts invalid hex digits.
+    """
+    if "\\" in raw:
+        raise ReadOnlyQueryError(
+            "Backslashes in quoted ClickHouse identifiers are not allowed because "
+            "they can disguise a function name; write the name without escapes and "
+            "double a quote character to include it"
+        )
+    return raw.upper()
+
+
+def _is_disputed_heredoc(query: str, start: int) -> bool:
+    """Find a repeated ``$...$`` that servers before 25.8 read as a heredoc."""
+    end = query.find("$", start + 1)
+    return end >= 0 and query.find(query[start:end + 1], end + 1) >= 0
+
+
+def _tokens(query: str, comments: list[str] | None = None) -> tuple[list[_Token], bool]:
+    """Tokenize ClickHouse quoting, heredocs, and nested/line comments.
+
+    The text of each comment is added to ``comments`` when it is given.
+    """
     tokens = []
     parser_compatible = True
     i = 0
@@ -41,10 +66,14 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             i += 1
         elif query.startswith(("--", "//", "#!", "# "), i):
             # A carriage return does not end a ClickHouse line comment.
+            start = i
             while i < len(query) and query[i] != "\n":
                 i += 1
+            if comments is not None:
+                comments.append(query[start:i])
         elif query.startswith("/*", i):
             depth = 1
+            start = i
             i += 2
             while i < len(query) and depth:
                 if query.startswith("/*", i):
@@ -57,6 +86,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                     i += 1
             if depth:
                 raise ReadOnlyQueryError("Unterminated ClickHouse comment")
+            if comments is not None:
+                comments.append(query[start:i])
         elif ch in "xXbB" and query[i + 1:i + 2] == "'":
             # ClickHouse lexes adjacent hex/binary prefixes as string literals.
             # These forms allow digits only, without ordinary quote escapes.
@@ -72,11 +103,13 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             end = query.find(closing, i + 1)
             if end < 0:
                 raise ReadOnlyQueryError("Unterminated ClickHouse quoted value")
+            name = "" if ch == "‘" else query[i + 1:end].upper()
             i = end + 1
-            tokens.append(_Token("string" if ch == "‘" else "identifier", "", i))
+            tokens.append(_Token("string" if ch == "‘" else "identifier", "", i, name=name))
         elif ch in "'\"`":
             quote = ch
             i += 1
+            start = i
             while i < len(query):
                 if query[i] == "\\":
                     i += 2
@@ -90,7 +123,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                     i += 1
             else:
                 raise ReadOnlyQueryError("Unterminated ClickHouse quoted value")
-            tokens.append(_Token("string" if quote == "'" else "identifier", "", i))
+            name = "" if quote == "'" else _identifier_name(query[start:i - 1])
+            tokens.append(_Token("string" if quote == "'" else "identifier", "", i, name=name))
         elif ch == "$" and (match := _HEREDOC.match(query, i)):
             tag = match.group()
             end = query.find(tag, match.end())
@@ -98,13 +132,25 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                 # An unmatched $tag$ prefix can instead be an identifier.
                 word = _WORD.match(query, i)
                 assert word is not None
-                tokens.append(_Token("word", word.group().upper(), word.end()))
+                name = word.group().upper()
+                tokens.append(_Token("word", name, word.end(), name=name))
                 i = word.end()
             else:
                 tokens.append(_Token("string", "", end + len(tag)))
                 i = end + len(tag)
+        elif ch == "$" and _is_disputed_heredoc(query, i):
+            raise ReadOnlyQueryError(
+                "ClickHouse heredoc tags may contain only letters, digits and underscores; "
+                "server versions disagree about any other tag"
+            )
         elif match := _WORD.match(query, i):
-            tokens.append(_Token("word", match.group().upper(), match.end()))
+            if ch.isdigit() and "$" in match.group():
+                # The server ends the number there and may start a heredoc.
+                raise ReadOnlyQueryError(
+                    "Separate a number from a following '$' in ClickHouse queries"
+                )
+            name = match.group().upper()
+            tokens.append(_Token("word", name, match.end(), name=name))
             i = match.end()
         else:
             tokens.append(_Token("symbol", ch, i + 1))
@@ -121,12 +167,90 @@ _EXPLAIN_MODES = {
 }
 
 
+_CLUSTER_FUNCTIONS = {"CLUSTER", "CLUSTERALLREPLICAS"}
+_LOCAL_TABLE_FUNCTIONS = {"MERGE", "NUMBERS", "VIEW"}
+# readonly=1 allows these although they write: a counter in Keeper and the
+# server log.
+_WRITING_FUNCTIONS = {"GENERATESERIALID": "generateSerialID", "LOGTRACE": "logTrace"}
+
+
+def _refuse_described_function(target: list[str]) -> None:
+    """Allow DESCRIBE of a table or subquery, not of a table function.
+
+    Before 26.3 the server runs url(), remote() and the like to find their
+    columns despite readonly=1, and their arguments may contain subqueries.
+    Inside a subquery it refuses them.
+    """
+    if len(target) > 1 and target[0] == "TABLE":
+        target = target[1:]
+    if target[:1] != ["("] and "(" in target:
+        raise ReadOnlyQueryError(
+            "ClickHouse DESCRIBE of a table function is not allowed because it can "
+            "contact other servers; describe a table or a subquery instead"
+        )
+
+
+def _refuse_unsafe_functions(tokens: list[_Token]) -> None:
+    """Refuse functions that write or send data although readonly=1 allows them."""
+    for i, token in enumerate(tokens):
+        if token.name in _WRITING_FUNCTIONS:
+            raise ReadOnlyQueryError(
+                f"ClickHouse function {_WRITING_FUNCTIONS[token.name]} is not allowed "
+                "in read-only mode because it writes on the server"
+            )
+        if token.name == "HASCOLUMNINTABLE":
+            # With a hostname it connects there. Arguments can come from
+            # untuple() or z.*, so their number cannot be told from the text.
+            raise ReadOnlyQueryError(
+                "ClickHouse function hasColumnInTable is not allowed because it can "
+                "contact other servers; query system.columns instead"
+            )
+        called = tokens[i + 1:i + 2] and tokens[i + 1].value == "("
+        if called and (
+            token.name == "VIEWIFPERMITTED"
+            or token.name in _CLUSTER_FUNCTIONS and _wraps_table_function(tokens, i + 1)
+        ):
+            # Servers before 24.3 run url() and the like in there.
+            raise ReadOnlyQueryError(
+                "ClickHouse viewIfPermitted, and any function call inside the arguments of "
+                "cluster or clusterAllReplicas other than merge, numbers or view, are not "
+                "allowed because they can contact other servers; write names literally and "
+                "omit the sharding key"
+            )
+
+
+def _wraps_table_function(tokens: list[_Token], start: int) -> bool:
+    """Find a call in the argument list at ``start``, except to a local function.
+
+    The server checks what a local function itself reads.
+    """
+    depth = 0
+    local_from = None
+    for i in range(start, len(tokens)):
+        if tokens[i].value == "(":
+            depth += 1
+            name = tokens[i - 1].name
+            if depth > 1 and local_from is None and name:
+                if name not in _LOCAL_TABLE_FUNCTIONS:
+                    return True
+                local_from = depth
+        elif tokens[i].value == ")":
+            if depth == local_from:
+                local_from = None
+            depth -= 1
+            if depth == 0:
+                break
+    return False
+
+
 def _require_read_statement(tokens: list[_Token]) -> None:
     words = [token.value for token in tokens]
     i = 0
     while i < len(words):
         command = words[i]
         if command in _READ_COMMANDS:
+            if command in ("DESCRIBE", "DESC"):
+                _refuse_described_function(words[i + 1:])
             return
         if command == "(":
             i += 1
@@ -219,6 +343,38 @@ def _refuse_nested_commands(tokens: list[_Token]) -> None:
             )
 
 
+# clickhouse-client looks for these words in the first {...} of a comment. A
+# quoted JSON key such as {"error": 1} is not one of them. The client ignores
+# {"title": "error rate"} and {"echo": 1} too, but those are refused: only a
+# quote directly after retry, error, serverError or clientError lets a word pass,
+# and the client reads echo"" as a hint.
+_CLIENT_HINT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:echo(?:On|Off)?|(?:retry|error|serverError|clientError)(?![\"'`]))"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def refuse_client_hints(query: str) -> None:
+    """Refuse the test hints clickhouse-client reads from comments.
+
+    ``-- { serverError 395 }`` makes the client hide that error, so a query that
+    failed halfway looks complete. ``-- { echoOn }`` adds the query to the result.
+    """
+    if "{" not in query:
+        return
+    comments: list[str] = []
+    _tokens(query, comments)
+    for comment in comments:
+        if _CLIENT_HINT.search(comment.partition("{")[2].partition("}")[0]):
+            raise ReadOnlyQueryError(
+                "Comments with clickhouse-client test hints, such as { serverError 395 } "
+                "or { echoOn }, are not allowed because they can hide a failed query. "
+                "A comment is refused when its first {...} contains echo, echoOn or echoOff "
+                "as a word, or retry, error, serverError or clientError as a word that no "
+                "quote follows directly; remove the braces, the word or the comment"
+            )
+
+
 def is_explain_ast(query: str) -> bool:
     """Identify validated EXPLAIN AST queries, including leading comments."""
     if "explain" not in query.lower():
@@ -302,4 +458,5 @@ def sanitize_clickhouse_read_only_sql(query: str) -> str:
                 "ClickHouse FORMAT clauses are not allowed; results use TabSeparatedWithNames"
             )
     _refuse_nested_commands(tokens)
+    _refuse_unsafe_functions(tokens)
     return stripped

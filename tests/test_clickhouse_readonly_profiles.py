@@ -6,6 +6,7 @@ because the probe and execution can reach different servers.
 
 import asyncio
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -119,7 +120,10 @@ def _fake_clickhouse_client(monkeypatch, processes):
     commands = []
 
     async def fake_exec(*cmd, **kwargs):
-        commands.append(list(cmd))
+        # The query file is gone once the client exits, so keep its content.
+        query_file = Path(cmd[cmd.index("--queries-file") + 1])
+        assert query_file.stat().st_mode & 0o077 == 0
+        commands.append([*cmd, "query-text", query_file.read_text(encoding="utf-8")])
         return processes.pop(0)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -127,7 +131,7 @@ def _fake_clickhouse_client(monkeypatch, processes):
 
 
 def _query_of(cmd):
-    return cmd[cmd.index("--query") + 1]
+    return cmd[cmd.index("query-text") + 1]
 
 
 def _format_of(cmd):

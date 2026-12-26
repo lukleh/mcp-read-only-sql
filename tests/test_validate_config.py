@@ -25,6 +25,9 @@ def write_config(tmp_path, content):
 
 @pytest.mark.parametrize("update", [
     {"max_result_bytes": 1024},
+    {"max_result_file_bytes": 0},
+    {"sslmode": "verify_full"},
+    {"sslrootcert": "/ca.crt"},
     {"password_env": "OLD_PASSWORD"},
     {"query_timeout": True},
     {"connection_timeout": False},
@@ -80,6 +83,17 @@ def test_validator_keeps_private_key_file_diagnostics(tmp_path, capsys):
     assert load_connections(path)
     assert not validate_config(path)
     assert "SSH private key not found" in capsys.readouterr().out
+
+
+def test_validator_reports_missing_root_certificate(tmp_path, capsys):
+    certificate = tmp_path / "ca.crt"
+    path = write_config(tmp_path, [{
+        **BASE, "sslmode": "verify-full", "sslrootcert": str(certificate),
+    }])
+    assert not validate_config(path)
+    assert "sslrootcert file not found" in capsys.readouterr().out
+    certificate.write_text("certificate")
+    assert validate_config(path)
 
 
 @pytest.mark.parametrize("explicit", [False, True])

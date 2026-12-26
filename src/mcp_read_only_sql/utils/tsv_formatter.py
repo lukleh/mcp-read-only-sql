@@ -1,9 +1,15 @@
 """TSV formatter for database query results."""
 
-from typing import Any, TextIO
+from typing import Any, Protocol
 
 # Characters that make psql's CSV mode quote a field when tab is the separator.
 _QUOTE_TRIGGERS = ("\t", '"', "\r", "\n")
+
+
+class TextWriter(Protocol):
+    """Anything that accepts text through ``write``."""
+
+    def write(self, data: str, /) -> object: ...
 
 
 def format_tsv_field(value: Any) -> str:
@@ -28,7 +34,7 @@ def format_tsv_line(values: list[Any]) -> str:
     return "\t".join(format_tsv_field(value) for value in values)
 
 
-def write_tsv_text_line(handle: TextIO, line: str, wrote_content: bool) -> bool:
+def write_tsv_text_line(handle: TextWriter, line: str, wrote_content: bool) -> bool:
     """Write a preformatted TSV line without adding a trailing newline."""
     if wrote_content:
         handle.write("\n")

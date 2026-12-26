@@ -2,6 +2,8 @@ import logging
 import os
 from pathlib import Path
 
+from psycopg2.extensions import make_dsn
+
 from ...errors import ConnectorError
 from ...utils.cli_process import stream_cli_process
 from ...utils.sql_guard import (
@@ -12,8 +14,12 @@ from ...utils.sql_guard import (
     sanitize_postgresql_read_only_sql,
 )
 from ..base_cli import BaseCLIConnector
+from .tls import libpq_tls_parameters
 
 logger = logging.getLogger(__name__)
+
+# Rows psql holds in memory at a time, the same batch the Python connector uses.
+_FETCH_COUNT = 1000
 
 
 class PostgreSQLCLIConnector(BaseCLIConnector):
@@ -73,12 +79,21 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
 
             # Use specified database or configured database (validated)
             db_name = self._resolve_database(database)
+            tls_parameters = libpq_tls_parameters(
+                self.connection, selected_server.host, tunnelled=bool(local_port)
+            )
+            if tls_parameters:
+                # psql takes a connection string in place of the database name.
+                host = tls_parameters.pop("host", host)
+                db_name = make_dsn(dbname=db_name, **tls_parameters)
 
             # Build psql command with read-only enforcement. psql's
             # --single-transaction opens the transaction; the command string
             # makes it read-only before the statement runs. The statement
             # timeout is capped at the hard timeout: when psql is killed at
             # the hard timeout, the server ends the statement by then too.
+            # psql 16 and older get the timeout for each batch of rows, so
+            # there the server can work for up to one more query_timeout.
             statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
             # PostgreSQL parses a whole -c string before running any of it, so
             # these must arrive separately to govern how the query is lexed.
@@ -88,10 +103,10 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
                 "SET LOCAL standard_conforming_strings = on; "
                 f"SET LOCAL statement_timeout = {statement_timeout_ms}"
             )
-            wrapped_query = f"""
-                {shadow_guard}
-                {sanitized_query};
-            """
+            # The check also gets its own string: psql 16 and older stream only
+            # a string that starts with SELECT. ON_ERROR_STOP keeps a refusal
+            # from reaching the query.
+            statements = [setup_query, shadow_guard, f"{sanitized_query};"]
 
             # Build psql command with individual parameters.
             # Resolve the client binary explicitly so installs that are not on
@@ -107,6 +122,8 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
                 "--single-transaction",
                 "-v",
                 "ON_ERROR_STOP=1",
+                "-v",
+                f"FETCH_COUNT={_FETCH_COUNT}",  # Stream instead of collecting the result
                 "-q",  # No command tags on stdout
                 "-h",
                 host,  # Host
@@ -119,11 +136,10 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
                 "--csv",  # CSV quoting rules, no footer
                 "-P",
                 "csv_fieldsep=\t",  # Tab as the field separator
-                "-c",
-                setup_query,
-                "-c",
-                wrapped_query,  # Query to execute
             ]
+            for statement in statements:
+                if statement:
+                    cmd += ["-c", statement]
 
             async def run_psql(env_vars: dict[str, str]) -> str | None:
                 async def run(emit):
@@ -139,10 +155,10 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
 
                 if output_path is None:
                     chunks: list[str] = []
-                    await run(chunks.append)
+                    await run(self._limited(chunks.append).write)
                     return "".join(chunks)
                 with Path(output_path).open("w", encoding="utf-8", newline="") as handle:  # noqa: ASYNC230 -- local managed-file writes
-                    await run(handle.write)
+                    await run(self._limited(handle.write).write)
                 return None
 
             use_pgoptions = getattr(self.connection, "cli_requires_pgoptions", True)
