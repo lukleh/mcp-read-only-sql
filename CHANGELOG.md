@@ -7,6 +7,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
 ### Added
 
 - PostgreSQL connections accept `sslmode` and `sslrootcert` with both
