@@ -13,7 +13,7 @@ workflow (trusted publisher), so there is no token to store.
    ./run_tests.sh  # needs Docker
    ```
 
-4. Commit on `main`, then tag and push.
+4. Commit both files on `main`, then tag and push.
 
    ```bash
    git tag vX.Y.Z

@@ -2,8 +2,21 @@
 
 [![Tests](https://github.com/lukleh/mcp-read-only-sql/actions/workflows/test.yml/badge.svg)](https://github.com/lukleh/mcp-read-only-sql/actions/workflows/test.yml)
 
-An MCP (Model Context Protocol) server that runs **read-only** SQL on PostgreSQL and ClickHouse,
-directly or through an SSH tunnel.
+Lets an AI assistant such as Claude Code or Codex query your PostgreSQL and ClickHouse databases with
+**read-only** SQL. It is an MCP (Model Context Protocol) server.
+
+Ask, for example:
+
+- "Which tables hold orders, and how are they related?"
+- "Compare last week's sign-ups with the week before."
+
+What it offers:
+
+- Many databases in one config file, which it can import from DBeaver.
+- Connections through an SSH tunnel.
+- Your installed `psql` and `clickhouse-client`, or bundled Python drivers that need no client.
+- Results saved to files, so a large result does not fill the assistant's context.
+- Several layers of read-only checks, a timeout and a size limit for every query.
 
 ## Security
 
@@ -83,7 +96,7 @@ Other ports are used as they are and always without TLS. A proxy such as HAProxy
 so use `implementation: python` there. "Unexpected packet" errors from `cli` are a sign of this.
 
 The Python driver verifies TLS certificates. For `cli`, verification depends on the configuration of
-`clickhouse-client`.
+`clickhouse-client`, so turn on strict certificate and hostname checks there.
 
 ### PostgreSQL TLS
 
@@ -93,9 +106,8 @@ Only `verify-ca` and `verify-full` protect against somebody intercepting the con
 
 ### Several servers
 
-Only the first server in `servers` is used, unless a query names another one. There is no load
-balancing or failover. Keep the grants the same on all of them, and on all servers behind a shared
-address such as a load balancer.
+Keep the grants the same on all `servers` of a connection, and on all servers behind a shared address
+such as a load balancer.
 
 ### SSH tunnels
 
@@ -118,14 +130,16 @@ uvx mcp-read-only-sql@latest import-dbeaver ~/Library/DBeaverData/workspace6/Gen
 Without `--dry-run` it writes `connections.yaml`, with the decrypted passwords in it, and keeps a backup.
 
 - A full import replaces the file, including settings you added by hand.
-- `--only` updates the named connections and keeps your other settings. It keeps stored credentials
-  that DBeaver does not have.
+- `--only` updates the named connections and keeps your other settings. It also keeps servers that are
+  gone from DBeaver and stored credentials that DBeaver does not have. To remove those, run a full
+  import or edit the file.
 
 ## Development
 
 Both implementations stay fully supported.
 
-[tests/README.md](tests/README.md) describes the test suite, and [RELEASING.md](RELEASING.md) the
+[tests/README.md](https://github.com/lukleh/mcp-read-only-sql/blob/main/tests/README.md) describes the test suite, and
+[RELEASING.md](https://github.com/lukleh/mcp-read-only-sql/blob/main/RELEASING.md) the
 releases. `just` lists shortcuts for common tasks.
 
 ## License
