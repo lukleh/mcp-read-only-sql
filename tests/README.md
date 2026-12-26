@@ -17,7 +17,7 @@ To keep the databases running between test runs:
 ```bash
 docker-compose --profile test up -d
 docker cp mcp-ssh-bastion:/tmp/test_key /tmp/docker_test_key && chmod 600 /tmp/docker_test_key
-pytest -m docker
+uv run pytest -m docker
 docker-compose --profile test down
 ```
 

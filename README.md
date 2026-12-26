@@ -39,8 +39,9 @@ You need [uv](https://github.com/astral-sh/uv).
 
    `@latest` matters: without it, `uvx` can keep running an old cached release.
 
-2. Edit the file. Its comments describe the settings, and the sections below add what they do not
-   say. It holds passwords, so keep it private. Changes apply to the next tool call, without a restart.
+2. Edit the file: keep the example closest to your database, fill it in, and delete the others. The
+   comments describe the settings, and the sections below add what they do not say. The file holds
+   passwords, so keep it private. Changes apply to the next tool call, without a restart.
    After an invalid edit the server keeps the old settings, so to revoke access, change the login in
    the database.
 
@@ -73,6 +74,7 @@ the bundled drivers and needs no database client.
 | ClickHouse with `cli` | `clickhouse-client` |
 | SSH tunnels | `ssh` from OpenSSH 7.6 or newer |
 | SSH tunnels with a password | `sshpass` |
+| DBeaver import with saved passwords | `openssl` |
 
 `psql` 16 and older read results through a cursor. That rules out parallel plans, and the server can
 keep working for up to one more `query_timeout` after the call has timed out.
