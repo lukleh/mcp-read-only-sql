@@ -248,7 +248,12 @@ async def test_postgres_real_role_settings_cannot_split_a_string(
 ):
     """The server must see one string wherever the guard's parser saw one."""
     cursor, name = postgres_login
-    cursor.execute(f"ALTER ROLE {name} SET {setting} = '{value}'")
+    change = f"ALTER ROLE {name} SET {setting} = '{value}'"
+    if setting == "standard_conforming_strings" and cursor.connection.server_version >= 190000:
+        with pytest.raises(psycopg2.errors.FeatureNotSupported):
+            cursor.execute(change)
+        return
+    cursor.execute(change)
     connector = type(_build_postgres_connector(implementation))(
         make_connection({**POSTGRES_BASE_CONFIG, "username": name})
     )

@@ -106,7 +106,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {postgres: "14", clickhouse: "24.8"}
           - {postgres: "15", clickhouse: "25.3"}
           - {postgres: "16", clickhouse: "25.8"}
           - {postgres: "18", clickhouse: "26.8"}

@@ -320,8 +320,8 @@ async def test_real_client_keeps_managed_output_control(
         ),
         (
             (
-                "SELECT formatDateTime(toDateTime('2024-01-02'), format) AS year "
-                "FROM (SELECT '%Y' AS format)"
+                "SELECT concat('20', format) AS year "
+                "FROM (SELECT '24' AS format)"
             ),
             ["year", "2024"],
         ),

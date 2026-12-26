@@ -63,6 +63,11 @@ class Backend:
     def admin(self, query: str, database: str = "testdb") -> str:
         return self._exec(*self._client(query, database)).strip()
 
+    def version(self) -> tuple[int, ...]:
+        """The version of the server, such as (17, 11) or (26, 3, 77, 6)."""
+        query = "SHOW server_version" if self.vendor == "postgresql" else "SELECT version()"
+        return tuple(int(part) for part in self.admin(query).split(" ")[0].split("."))
+
     def state(self) -> str:
         """Everything a query could have changed: data, schema, grants, files."""
         data = {
@@ -467,6 +472,9 @@ async def test_state_check_notices_changes(backend):
             (f"CREATE DATABASE {tag}", f"DROP DATABASE {tag} SYNC"),
         ],
     }[backend.vendor]
+    if backend.vendor == "clickhouse" and backend.version() < (25, 4):
+        # Older servers have no statement that changes the comment of a database.
+        changes = [change for change in changes if "MODIFY COMMENT" not in change[0]]
     before = backend.state()
     for change, undo in changes:
         backend.admin(change)
@@ -533,7 +541,12 @@ async def test_role_settings_cannot_smuggle_statements(
 ):
     """The database must see one string wherever the guard's parser saw one."""
     backend, name = postgres_login
-    backend.admin(f"ALTER ROLE {name} SET {setting} = '{value}'")
+    change = f"ALTER ROLE {name} SET {setting} = '{value}'"
+    if setting == "standard_conforming_strings" and backend.version() >= (19,):
+        with pytest.raises(AssertionError, match="non-standard string literals are not supported"):
+            backend.admin(change)
+        return
+    backend.admin(change)
     before = backend.state()
     payload = f"; commit; begin read write; delete from public.{name}; commit; --"
     async with running_server(
@@ -702,6 +715,9 @@ async def test_planted_objects_cannot_replace_builtins(implementation, postgres_
             ("SELECT definition FROM pg_catalog.pg_views WHERE viewname LIKE 'vw'", "public.=(oid,oid)"),
             ("SELECT view_definition FROM information_schema.views WHERE table_name LIKE 'vw'", "public.=(oid,oid)"),
         ]
+        if backend.version() < (16,):
+            # PostgreSQL 16 added this function.
+            public_first = [case for case in public_first if "pg_input_is_valid" not in case[0]]
         # Each planted object really runs without the guard.
         for setup, queries in (("", usual), (f"SET search_path = {order};", public_first)):
             for query, _ in queries:
