@@ -92,6 +92,8 @@ class PostgreSQLCLIConnector(BaseCLIConnector):
             # makes it read-only before the statement runs. The statement
             # timeout is capped at the hard timeout: when psql is killed at
             # the hard timeout, the server ends the statement by then too.
+            # psql 16 and older get the timeout for each batch of rows, so
+            # there the server can work for up to one more query_timeout.
             statement_timeout_ms = max(1, int(min(self.query_timeout, self.hard_timeout) * 1000))
             # PostgreSQL parses a whole -c string before running any of it, so
             # these must arrive separately to govern how the query is lexed.

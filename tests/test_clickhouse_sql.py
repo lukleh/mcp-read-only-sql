@@ -533,9 +533,41 @@ def test_describing_a_table_function_is_refused(query):
     "SELECT hasColumnInTable('h', 'd', 't', 'c')",
     "SELECT hasColumnInTable('h', 'u', 'p', 'd', 't', 'c')",
     "SELECT `hasColumnInTable` /* c */ ('h', (SELECT any(x) FROM t), 'd', 't', 'c')",
+    # The number of arguments is not visible in these.
+    "SELECT hasColumnInTable()('h', 'd', 't', 'c')",
+    "SELECT hasColumnInTable(untuple(('h', 'd', 't', 'c')))",
+    "WITH ('h', 'd', 't', 'c') AS z SELECT hasColumnInTable(z.*)",
+    "SELECT hasColumnInTable('d', 't', 'c')",
 ])
 def test_remote_column_lookup_is_refused(query):
-    with pytest.raises(ReadOnlyQueryError, match="hasColumnInTable with a hostname"):
+    with pytest.raises(ReadOnlyQueryError, match="hasColumnInTable is not allowed"):
+        sanitize_clickhouse_read_only_sql(query)
+
+
+@pytest.mark.parametrize("tag", ["$-$", "$a b$", "$\u00e9$", "$'$", "$\n$"])
+@pytest.mark.parametrize("hidden", [
+    "SELECT {tag} ' {tag}, logTrace('m') -- '",
+    "SELECT * FROM (SELECT {tag} ' {tag} AS a, 1 AS r SETTINGS readonly = 0) -- '",
+])
+def test_heredoc_tag_only_older_servers_accept_is_refused(tag, hidden):
+    with pytest.raises(ReadOnlyQueryError, match="heredoc tags"):
+        sanitize_clickhouse_read_only_sql(hidden.format(tag=tag))
+
+
+def test_heredoc_after_a_number_is_refused():
+    with pytest.raises(ReadOnlyQueryError, match="Separate a number"):
+        sanitize_clickhouse_read_only_sql("SELECT 1$$ ' $$, logTrace('m') -- '")
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM cluster('c', url('http://h/', 'CSV'))",
+    "SELECT * FROM `cluster`('c', `url`('http://h/', 'CSV'))",
+    "SELECT * FROM clusterAllReplicas('c', (remote('h', 'd', 't')))",
+    "SELECT * FROM cluster('c', merge('d', 't'), url('http://h/'))",
+    "SELECT * FROM viewIfPermitted(SELECT 1 a ELSE url('http://h/', 'CSV'))",
+])
+def test_table_function_older_servers_run_inside_another_is_refused(query):
+    with pytest.raises(ReadOnlyQueryError, match="viewIfPermitted, and cluster"):
         sanitize_clickhouse_read_only_sql(query)
 
 
@@ -566,8 +598,13 @@ def test_backslash_in_a_string_and_doubled_quote_in_a_name_are_allowed():
     "DESCRIBE table", "DESCRIBE TABLE t -- url(1)",
     "DESCRIBE (SELECT max(x) FROM t)", "DESCRIBE TABLE (SELECT * FROM numbers(3))",
     "SELECT x FROM t ORDER BY x DESC LIMIT (1)",
-    "SELECT hasColumnInTable('d', 't', 'c'), 1, 2",
-    "SELECT hasColumnInTable(concat('a', 'b'), 't', 'c')",
+    "SELECT 'hasColumnInTable(1)'",
+    "SELECT $tag$ it's $tag$, $$ ' $$, $x FROM t WHERE a = '$-$' AND b = '$-$'",
+    "SELECT count() FROM cluster('c', db.t)",
+    "SELECT max(x) FROM clusterAllReplicas('c', 'db', 't')",
+    "SELECT * FROM clusterAllReplicas('c', merge(currentDatabase(), '^t'))",
+    "SELECT * FROM cluster('c', view(SELECT max(x) FROM t))",
+    "SELECT cluster, max(x) FROM system.clusters GROUP BY cluster",
     "SELECT 'generateSerialID(1)', $x$logTrace('m')$x$ -- generateSerialID(1)",
 ])
 def test_similar_reads_are_still_allowed(query):

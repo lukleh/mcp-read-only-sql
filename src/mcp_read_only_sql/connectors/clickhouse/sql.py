@@ -44,6 +44,12 @@ def _identifier_name(raw: str) -> str:
     return raw.upper()
 
 
+def _is_disputed_heredoc(query: str, start: int) -> bool:
+    """Find a repeated ``$...$`` that servers before 25.8 read as a heredoc."""
+    end = query.find("$", start + 1)
+    return end >= 0 and query.find(query[start:end + 1], end + 1) >= 0
+
+
 def _tokens(query: str) -> tuple[list[_Token], bool]:
     """Tokenize ClickHouse quoting, heredocs, and nested/line comments."""
     tokens = []
@@ -123,7 +129,17 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             else:
                 tokens.append(_Token("string", "", end + len(tag)))
                 i = end + len(tag)
+        elif ch == "$" and _is_disputed_heredoc(query, i):
+            raise ReadOnlyQueryError(
+                "ClickHouse heredoc tags may contain only letters, digits and underscores; "
+                "server versions disagree about any other tag"
+            )
         elif match := _WORD.match(query, i):
+            if ch.isdigit() and "$" in match.group():
+                # The server ends the number there and may start a heredoc.
+                raise ReadOnlyQueryError(
+                    "Separate a number from a following '$' in ClickHouse queries"
+                )
             name = match.group().upper()
             tokens.append(_Token("word", name, match.end(), name=name))
             i = match.end()
@@ -142,6 +158,8 @@ _EXPLAIN_MODES = {
 }
 
 
+_CLUSTER_FUNCTIONS = {"CLUSTER", "CLUSTERALLREPLICAS"}
+_LOCAL_TABLE_FUNCTIONS = {"MERGE", "NUMBERS", "VIEW"}
 # readonly=1 allows these although they write: a counter in Keeper and the
 # server log.
 _WRITING_FUNCTIONS = {"GENERATESERIALID": "generateSerialID", "LOGTRACE": "logTrace"}
@@ -171,30 +189,48 @@ def _refuse_unsafe_functions(tokens: list[_Token]) -> None:
                 f"ClickHouse function {_WRITING_FUNCTIONS[token.name]} is not allowed "
                 "in read-only mode because it writes on the server"
             )
-        if token.name == "HASCOLUMNINTABLE" and _argument_count(tokens, i + 1) > 3:
-            # The longer forms connect to the host given in the first argument.
+        if token.name == "HASCOLUMNINTABLE":
+            # With a hostname it connects there. Arguments can come from
+            # untuple() or z.*, so their number cannot be told from the text.
             raise ReadOnlyQueryError(
-                "ClickHouse hasColumnInTable with a hostname is not allowed in "
-                "read-only mode; use hasColumnInTable(database, table, column)"
+                "ClickHouse function hasColumnInTable is not allowed because it can "
+                "contact other servers; query system.columns instead"
+            )
+        called = tokens[i + 1:i + 2] and tokens[i + 1].value == "("
+        if called and (
+            token.name == "VIEWIFPERMITTED"
+            or token.name in _CLUSTER_FUNCTIONS and _wraps_table_function(tokens, i + 1)
+        ):
+            # Servers before 24.3 run url() and the like in there.
+            raise ReadOnlyQueryError(
+                "ClickHouse viewIfPermitted, and cluster or clusterAllReplicas around "
+                "another table function, are not allowed because they can contact other "
+                "servers; inside cluster only merge, numbers and view are accepted"
             )
 
 
-def _argument_count(tokens: list[_Token], start: int) -> int:
-    """Count the arguments of the parenthesized list at ``start``, 0 without one."""
-    if start >= len(tokens) or tokens[start].value != "(":
-        return 0
+def _wraps_table_function(tokens: list[_Token], start: int) -> bool:
+    """Find a call in the argument list at ``start``, except to a local function.
+
+    The server checks what a local function itself reads.
+    """
     depth = 0
-    count = 1
-    for token in tokens[start:]:
-        if token.value in ("(", "[", "{"):
+    local_from = None
+    for i in range(start, len(tokens)):
+        if tokens[i].value == "(":
             depth += 1
-        elif token.value in (")", "]", "}"):
+            name = tokens[i - 1].name
+            if depth > 1 and local_from is None and name:
+                if name not in _LOCAL_TABLE_FUNCTIONS:
+                    return True
+                local_from = depth
+        elif tokens[i].value == ")":
+            if depth == local_from:
+                local_from = None
             depth -= 1
             if depth == 0:
                 break
-        elif token.value == "," and depth == 1:
-            count += 1
-    return count
+    return False
 
 
 def _require_read_statement(tokens: list[_Token]) -> None:

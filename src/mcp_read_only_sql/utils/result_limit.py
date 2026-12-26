@@ -9,8 +9,8 @@ from ..errors import ConnectorError
 class LimitedWriter:
     """Pass output on to ``write`` until the result would exceed ``max_bytes``.
 
-    The chunk that would cross the limit is never written, and the error ends
-    the query, so a cut-off result cannot be mistaken for a complete one.
+    The chunk that would cross the limit is never written, and the error stops
+    the client, so a cut-off result cannot be mistaken for a complete one.
     """
 
     def __init__(self, write: Callable[[Any], object], max_bytes: int):
@@ -23,7 +23,7 @@ class LimitedWriter:
         if self._written > self._max_bytes:
             raise ConnectorError(
                 f"Result is larger than max_result_file_bytes ({self._max_bytes} bytes); "
-                "the query was stopped and no result was kept. Select fewer rows or "
+                "reading was stopped and no result was kept. Select fewer rows or "
                 "columns, or raise max_result_file_bytes for this connection"
             )
         self._write(data)

@@ -179,7 +179,10 @@ fewer settings.
 | Multiple statements, INTO OUTFILE, explicit output FORMAT | Reject before execution | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
 | `generateSerialID` (writes a counter to Keeper) and `logTrace` (writes to the server log), also as quoted names. A backslash in any quoted name is refused, because escapes can disguise a function name | Reject before connecting; `readonly=1` allows both | `test_writing_functions_are_refused_before_connecting`, `test_backslash_in_a_quoted_name_is_refused`, `test_e2e_read_only.py` |
 | DESCRIBE of a table function | Reject before connecting. Servers before 26.3 run `url()` or `remote()` here despite `readonly=1`. Tables and subqueries are accepted, and the server refuses such functions inside a subquery | `test_describing_a_table_function_is_refused`, `test_e2e_read_only.py` |
-| `hasColumnInTable` with a hostname | Reject before connecting; the server connects to that host despite `readonly=1` | `test_remote_column_lookup_is_refused`, `test_e2e_read_only.py` |
+| `hasColumnInTable` | Reject before connecting; given a hostname, the server connects to it despite `readonly=1` | `test_remote_column_lookup_is_refused`, `test_e2e_read_only.py` |
+| `viewIfPermitted`, and `cluster` or `clusterAllReplicas` around a table function other than `merge`, `numbers` or `view` | Reject before connecting. Servers before 24.3 run `url()` there despite `readonly=1` | `test_table_function_older_servers_run_inside_another_is_refused`, `test_e2e_read_only.py` |
+| Heredoc tags with other characters than letters, digits and underscores | Reject before connecting; servers before 25.8 accept them, so they could hide a clause | `test_heredoc_tag_only_older_servers_accept_is_refused` |
+| Long dashes, which `clickhouse-client` turns into `--` in its arguments | The CLI connector passes the query in a private temporary file, so the server gets the text that was checked | `test_clickhouse_cli_includes_readonly_flag`, `test_e2e_read_only.py` |
 | PARALLEL WITH, SETTINGS clauses at any depth | Reject before connecting | `test_clickhouse_sql.py`, `test_e2e_read_only.py` |
 
 The [server permissions reference](https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries)

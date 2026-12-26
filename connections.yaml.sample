@@ -47,7 +47,7 @@
   username: analyst
   password: change_me
   sslmode: verify-full  # disable, allow, prefer, require, verify-ca or verify-full
-  sslrootcert: ~/.postgresql/root.crt  # Default; or "system" (libpq 16+)
+  sslrootcert: ~/.postgresql/root.crt  # Default; or "system" (cli only, psql 16+)
 
 # ============================================================================
 # MULTI-DATABASE ACCESS (ALLOWLIST)

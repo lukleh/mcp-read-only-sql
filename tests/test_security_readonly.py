@@ -4,6 +4,7 @@ This is a critical security test for Layer 2 of our three-layer security model.
 """
 
 import asyncio
+from pathlib import Path
 from typing import ClassVar
 
 import clickhouse_connect
@@ -414,6 +415,8 @@ async def test_clickhouse_cli_includes_readonly_flag(clickhouse_config, monkeypa
     async def fake_create_subprocess_exec(*cmd, **kwargs):
         captured["cmd"] = list(cmd)
         captured["env"] = kwargs.get("env", {})
+        captured["file"] = Path(cmd[cmd.index("--queries-file") + 1])
+        captured["query"] = captured["file"].read_text(encoding="utf-8")
         process = FakeCLIProcess(["col\n"])
         captured["process"] = process
         return process
@@ -421,15 +424,19 @@ async def test_clickhouse_cli_includes_readonly_flag(clickhouse_config, monkeypa
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
 
     connector = ClickHouseCLIConnector(clickhouse_config)
-    result = await connector.execute_query("SELECT 1")
+    # The client would turn these dashes into "--" in a command-line argument.
+    query = "SELECT '\u2014 \u2013 \u2212'"
+    result = await connector.execute_query(query)
 
     assert result == "col"
     cmd = captured["cmd"]
+    assert captured["query"] == query
+    assert not captured["file"].exists()
+    assert "--query" not in cmd and query not in cmd
     assert "--readonly" in cmd
     assert "--max_execution_time" in cmd
     assert "--ask-password" in cmd
     assert "--password" not in cmd
-    assert any(part == "SELECT 1" for part in cmd)
     assert connector.password == "testpass"
     assert captured["process"].stdin.writes == [b"testpass\n"]
     assert captured["process"].stdin.drained is True

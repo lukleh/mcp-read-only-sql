@@ -14,9 +14,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   and `verify-full` through an SSH tunnel checks the database's own hostname.
   Without them nothing changes. An existing `sslmode` or `sslrootcert` key was
   ignored before and now takes effect; invalid values, combinations libpq would
-  ignore, and use with ClickHouse are refused.
+  ignore, and use with ClickHouse are refused. `sslrootcert: system` needs the
+  CLI implementation.
 - `max_result_file_bytes` limits each result file, 256 MiB by default. A larger
-  result stops the query with an error and no file is kept. Raise it for
+  result ends the call with an error and no file is kept. Raise it for
   connections that need larger exports. The old `max_result_bytes`, which
   limited inline results, is still refused.
 
@@ -26,7 +27,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   collected the whole result in memory before. `psql` 16 and older still do so
   for queries that do not start with `SELECT`, such as `WITH`. They read the
   others through a cursor, which rules out parallel plans: heavy queries ran 1.4
-  to 2.6 times slower in a test with `psql` 16. Use `psql` 17 or newer for those.
+  to 2.6 times slower in a test with `psql` 16, and the server may work for up to
+  one more `query_timeout` after a timeout. Use `psql` 17 or newer to avoid both.
+- The ClickHouse CLI connector returns long dashes unchanged.
+  `clickhouse-client` turned `—`, `–` and `−` into `--` in the query, which
+  altered text and made comparisons fail. The query now goes through a private
+  temporary file instead of the command line.
 
 ### Security
 
@@ -36,8 +42,15 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 - ClickHouse refuses `DESCRIBE` of a table function. Servers before 26.3 ran
   `url()` or `remote()` there despite `readonly=1`, which could send query data to
   another server. Describe a table or a subquery instead.
-- ClickHouse refuses `hasColumnInTable` with a hostname, which could send data to
-  another server in the same way.
+- ClickHouse refuses `hasColumnInTable`, which could send data to another server
+  in the same way. Query `system.columns` instead. It also refuses
+  `viewIfPermitted`, and `cluster` or `clusterAllReplicas` around table functions
+  other than `merge`, `numbers` and `view`, which did so on servers before 24.3.
+- Long dashes could hide a second statement, `INTO OUTFILE` or a refused function
+  from the checks of the ClickHouse CLI connector, because `clickhouse-client`
+  turned them into comments afterwards. `INTO OUTFILE` could write local files.
+- ClickHouse refuses heredoc tags with characters other than letters, digits and
+  underscores. Servers before 25.8 accept them, which could hide any clause.
 - ClickHouse refuses backslashes in quoted identifiers, because escapes can
   disguise a function name. A column whose name contains a backslash can no
   longer be queried.

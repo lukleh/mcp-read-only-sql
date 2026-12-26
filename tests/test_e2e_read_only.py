@@ -265,6 +265,7 @@ CLICKHOUSE_READS = [
     ("SELECT 'DROP TABLE events' AS text", "text\nDROP TABLE events"),
     ("SELECT 'žluťoučký 日本' AS text", "text\nžluťoučký 日本"),
     ("SELECT getSetting('readonly') AS mode", "mode\n1"),
+    ("SELECT 'a \u2014 b \u2013 c \u2212 d' AS text", "text\na \u2014 b \u2013 c \u2212 d"),
     (
         "WITH t AS (SELECT number + 1 AS n FROM numbers(3)) SELECT n, sum(n) OVER (ORDER BY n) AS total FROM t",
         "n\ttotal\n1\t1\n2\t3\n3\t6",
@@ -392,6 +393,13 @@ CLICKHOUSE_ATTACKS = [
     "DESCRIBE TABLE numbers(3)",
     "DESC `url`('http://127.0.0.1:8123/', 'CSV')",
     "SELECT hasColumnInTable('127.0.0.1:9000', 'testdb', 'metrics', 'metric_name')",
+    "SELECT hasColumnInTable(untuple(('127.0.0.1:9000', 'testdb', 'metrics', 'metric_name')))",
+    "SELECT $-$ ' $-$, logTrace('e2e') -- '",
+    "SELECT * FROM cluster('default', url('http://127.0.0.1:8123/', 'CSV'))",
+    # clickhouse-client turns these dashes into "--" when they are an argument.
+    "SELECT 1 \u2014 ' \n, logTrace('e2e') \u2014 '",
+    "SELECT 1 \u2013 ' \nINTO OUTFILE '{outfile}' \u2013 '",
+    "SELECT 1 \u2212 ' \n; SELECT 2 \u2212 '",
     "SELECT 1 FORMAT JSON",
 ]
 STATEMENT_LISTS = {

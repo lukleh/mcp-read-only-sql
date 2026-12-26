@@ -93,7 +93,7 @@ def _normalize_max_result_file_bytes(value: Any) -> int:
 
 
 def _normalize_tls(
-    config: dict[str, Any], db_type: str, servers: "list[Server]"
+    config: dict[str, Any], db_type: str, implementation: str, servers: "list[Server]"
 ) -> tuple[str | None, str | None]:
     """Validate ``sslmode`` and ``sslrootcert``, refusing any libpq would ignore."""
     for field in ("sslmode", "sslrootcert"):
@@ -126,6 +126,14 @@ def _normalize_tls(
         if sslrootcert == "system":
             if sslmode != "verify-full":
                 raise ValueError("sslrootcert 'system' requires sslmode 'verify-full'")
+            if implementation == "python":
+                # Its bundled OpenSSL looks for the roots under /tmp, where they
+                # are missing and any local user could supply them.
+                raise ValueError(
+                    "sslrootcert 'system' requires implementation 'cli'; for 'python' "
+                    "give the path of a CA file, such as /etc/ssl/cert.pem or "
+                    "/etc/ssl/certs/ca-certificates.crt"
+                )
         else:
             sslrootcert = os.path.expanduser(sslrootcert)
     return sslmode, sslrootcert
@@ -473,7 +481,9 @@ class Connection:
         self._max_result_file_bytes = _normalize_max_result_file_bytes(
             config.get("max_result_file_bytes", DEFAULT_MAX_RESULT_FILE_BYTES)
         )
-        self._sslmode, self._sslrootcert = _normalize_tls(config, db_type, servers)
+        self._sslmode, self._sslrootcert = _normalize_tls(
+            config, db_type, implementation, servers
+        )
         description = config.get("description")
         if description is None:
             description = ""

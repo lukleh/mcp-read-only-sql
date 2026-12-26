@@ -224,6 +224,7 @@ def test_encrypted_mode_does_not_let_gssapi_replace_tls():
     ({"sslmode": "verify-full", "sslrootcert": " "}, "non-empty path"),
     ({"sslmode": "verify-full", "sslrootcert": None}, "non-empty path"),
     ({"sslmode": "verify-ca", "sslrootcert": "system"}, "requires sslmode 'verify-full'"),
+    ({"sslmode": "verify-full", "sslrootcert": "system", "implementation": "python"}, "requires implementation 'cli'"),
     ({"sslmode": "require", "servers": [{"host": "/run/postgresql", "port": 5432}]}, "Unix socket"),
     ({"type": "clickhouse", "sslmode": "require"}, "only supported for postgresql"),
     ({"type": "clickhouse", "sslrootcert": "/ca.crt"}, "only supported for postgresql"),
