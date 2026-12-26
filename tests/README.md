@@ -5,7 +5,7 @@ uv sync --extra dev
 ./run_tests.sh  # starts the databases in Docker, runs everything, stops them
 ```
 
-You need Docker, `psql`, `clickhouse-client` and `sshpass`. Tests of the `cli` implementation are skipped
+You need Docker, `nc`, `psql`, `clickhouse-client` and `sshpass`. Tests of the `cli` implementation are skipped
 when its client is missing.
 
 `test_e2e_read_only.py` is the main proof for changes to the read-only checks: it runs the real server
