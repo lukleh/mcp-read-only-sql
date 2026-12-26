@@ -97,6 +97,53 @@ jobs:
       run: |
         docker compose --profile test down || true
 
+  # Weekly: the read-only checks rely on how each server behaves, and users do
+  # not all run the versions that every pull request is tested with.
+  other-database-versions:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {postgres: "15", clickhouse: "25.3"}
+          - {postgres: "16", clickhouse: "25.8"}
+          - {postgres: "18", clickhouse: "26.8"}
+          - {postgres: "19", clickhouse: "26.12"}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.13"
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        version: "latest"
+
+    - name: Install dependencies
+      run: |
+        uv sync --extra dev
+
+    - name: Install system dependencies for CLI connectors
+      run: |
+        curl -fsSL 'https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key' | sudo gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" | sudo tee /etc/apt/sources.list.d/clickhouse.list
+        sudo apt-get update
+        sudo apt-get install -y postgresql-client clickhouse-client sshpass
+
+    - name: Run tests on PostgreSQL ${{ matrix.postgres }} and ClickHouse ${{ matrix.clickhouse }}
+      run: |
+        ./run_tests.sh
+      env:
+        PYTHONUNBUFFERED: 1
+        TEST_POSTGRES_VERSION: ${{ matrix.postgres }}
+        TEST_CLICKHOUSE_VERSION: ${{ matrix.clickhouse }}
+
   package-smoke:
     runs-on: ubuntu-latest
     needs: test

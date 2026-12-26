@@ -56,6 +56,9 @@ docker cp mcp-ssh-bastion:/tmp/test_key /tmp/docker_test_key && chmod 600 /tmp/d
 pytest -m docker                      # Tests requiring Docker
 docker-compose --profile test down
 
+# Run everything on other database versions (CI does this every week)
+TEST_POSTGRES_VERSION=15 TEST_CLICKHOUSE_VERSION=25.3 ./run_tests.sh
+
 # Override the Docker-exposed host/ports when localhost is not correct
 TEST_DOCKER_HOST=your-db-host TEST_SSH_HOST=your-ssh-host pytest -m docker
 ```

@@ -54,13 +54,15 @@ services:
   # Test databases (with tmpfs for ephemeral data)
   # ==========================================
   postgres-test:
-    image: postgres:17-alpine
+    image: postgres:${TEST_POSTGRES_VERSION:-17}-alpine
     container_name: mcp-postgres-test
     profiles: ["test"]
     environment:
       POSTGRES_DB: testdb
       POSTGRES_USER: testuser
       POSTGRES_PASSWORD: testpass
+      # PostgreSQL 18 and later would keep the data outside the tmpfs.
+      PGDATA: /var/lib/postgresql/data
     ports:
       - "5432:5432"
     tmpfs:
@@ -76,7 +78,7 @@ services:
       - mcp-network
 
   clickhouse-test:
-    image: clickhouse/clickhouse-server:26.3-alpine
+    image: clickhouse/clickhouse-server:${TEST_CLICKHOUSE_VERSION:-26.3}-alpine
     container_name: mcp-clickhouse-test
     profiles: ["test"]
     environment:
@@ -124,7 +126,7 @@ services:
 
   # Private databases only accessible via SSH tunnel
   postgres-private:
-    image: postgres:17-alpine
+    image: postgres:${TEST_POSTGRES_VERSION:-17}-alpine
     container_name: mcp-postgres-private
     profiles: ["test", "ssh"]
     environment:
@@ -142,7 +144,7 @@ services:
       retries: 5
 
   clickhouse-private:
-    image: clickhouse/clickhouse-server:26.3-alpine
+    image: clickhouse/clickhouse-server:${TEST_CLICKHOUSE_VERSION:-26.3}-alpine
     container_name: mcp-clickhouse-private
     profiles: ["test", "ssh"]
     environment:
