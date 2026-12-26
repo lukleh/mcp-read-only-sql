@@ -51,6 +51,11 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
   computed cluster names.
 - The ClickHouse CLI connector refuses comments with `clickhouse-client` test
   hints. `-- { serverError 395 }` made a query that failed halfway look complete.
+  A comment is refused when its first `{...}` contains `echo`, `echoOn` or
+  `echoOff` as a word, or `retry`, `error`, `serverError` or `clientError` as a
+  word that no quote follows directly. So `{"title": "error rate"}` and
+  `{"echo": 1}` are refused, while JSON comments such as those dbt adds keep
+  working with a key like `{"error": 1}` or without these words.
 - Long dashes could hide a second statement, `INTO OUTFILE` or a refused function
   from the checks of the ClickHouse CLI connector, because `clickhouse-client`
   turned them into comments afterwards. `INTO OUTFILE` could write local files.

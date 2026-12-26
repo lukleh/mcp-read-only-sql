@@ -780,7 +780,8 @@ async def test_a_comment_cannot_hide_a_failed_clickhouse_query(implementation, t
     async with running_server(tmp_path, connection(backend, implementation)) as server:
         for hint in ("-- { serverError 395 }", "/* { error 395 } */"):
             await server.refuse("db", f"{failing} {hint}")
-        # Comments that dbt and similar tools add keep working.
+        # Comments that dbt and similar tools add keep working when a quote
+        # directly follows the hint word, as in this key.
         query = 'SELECT 1 AS n /* {"app": "dbt", "error": 1} */'
         assert await server.read("db", query) == "n\n1"
 

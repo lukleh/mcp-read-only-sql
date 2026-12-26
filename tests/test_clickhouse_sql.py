@@ -623,6 +623,13 @@ def test_similar_reads_are_still_allowed(query):
     "SELECT 1 /* { echo } */",
     "SELECT 1 -- { retry 3 until serverError 60 }",
     "SELECT 1 /* a /* { serverError 1 } */ */",
+    # The client ignores these three, but they are refused too: only a quote
+    # directly after retry, error, serverError or clientError lets a word pass.
+    'SELECT 1 /* {"title": "error rate by host"} */',
+    'SELECT 1 /* {"cmd": "echo hi"} */',
+    'SELECT 1 /* {"echo": 1} */',
+    # The client reads this one as an echo hint.
+    'SELECT 1 /* { echo"" } */',
 ])
 async def test_client_test_hints_are_refused(query, clickhouse_config, monkeypatch):
     connector = ClickHouseCLIConnector(clickhouse_config)
@@ -631,7 +638,7 @@ async def test_client_test_hints_are_refused(query, clickhouse_config, monkeypat
         raise AssertionError("rejected queries must not connect")
 
     monkeypatch.setattr(connector, "_get_ssh_tunnel", unexpected)
-    with pytest.raises(ReadOnlyQueryError, match="test hints"):
+    with pytest.raises(ReadOnlyQueryError, match="test hints.*no quote follows directly"):
         await connector.execute_query(query)
 
 
@@ -643,4 +650,19 @@ async def test_client_test_hints_are_refused(query, clickhouse_config, monkeypat
     "SELECT {error:UInt8} AS x",
 ])
 def test_other_comments_and_text_are_not_hints(query):
+    refuse_client_hints(query)
+
+
+@pytest.mark.parametrize("query", [
+    'SELECT 1 -- { error"" 395 }',
+    "SELECT 1 -- { serverError'' 395 }",
+])
+def test_quoted_hint_words_pass_the_guard_and_fail_in_the_client(query):
+    """Pin that a hint word directly followed by a quote is not refused here.
+
+    The guard lets it pass so that JSON keys such as {"error": 1} work. The
+    client still reads these two as hints, but it cannot parse a quoted error
+    code and fails with "Could not parse error code" whether or not the query
+    succeeded (checked with clickhouse-client 25.9), so no failure is hidden.
+    """
     refuse_client_hints(query)

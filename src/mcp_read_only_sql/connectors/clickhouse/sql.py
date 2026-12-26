@@ -344,7 +344,10 @@ def _refuse_nested_commands(tokens: list[_Token]) -> None:
 
 
 # clickhouse-client looks for these words in the first {...} of a comment. A
-# quoted JSON key such as {"error": 1} is not one of them.
+# quoted JSON key such as {"error": 1} is not one of them. The client ignores
+# {"title": "error rate"} and {"echo": 1} too, but those are refused: only a
+# quote directly after retry, error, serverError or clientError lets a word pass,
+# and the client reads echo"" as a hint.
 _CLIENT_HINT = re.compile(
     r"(?<![A-Za-z0-9_])(?:echo(?:On|Off)?|(?:retry|error|serverError|clientError)(?![\"'`]))"
     r"(?![A-Za-z0-9_])"
@@ -365,8 +368,10 @@ def refuse_client_hints(query: str) -> None:
         if _CLIENT_HINT.search(comment.partition("{")[2].partition("}")[0]):
             raise ReadOnlyQueryError(
                 "Comments with clickhouse-client test hints, such as { serverError 395 } "
-                "or { echoOn }, are not allowed because they can hide a failed query; "
-                "remove the braces or the comment"
+                "or { echoOn }, are not allowed because they can hide a failed query. "
+                "A comment is refused when its first {...} contains echo, echoOn or echoOff "
+                "as a word, or retry, error, serverError or clientError as a word that no "
+                "quote follows directly; remove the braces, the word or the comment"
             )
 
 
