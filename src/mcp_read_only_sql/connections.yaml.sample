@@ -302,7 +302,7 @@
 # NOTES
 # ============================================================================
 # 1. Default implementation is 'cli' if not specified
-# 2. Default ports: PostgreSQL=5432, ClickHouse=9000 (native protocol)
+# 2. Default ports: PostgreSQL=5432, ClickHouse=9000 with cli, 8123 with python
 # 3. Query and connection timeouts and the result size limit are configurable per connection
 # 4. Successful query results are written to ~/.local/state/lukleh/mcp-read-only-sql/results/
 # 5. Use 'db' for a single allowed database, or 'allowed_databases' + 'default_database' for multiple

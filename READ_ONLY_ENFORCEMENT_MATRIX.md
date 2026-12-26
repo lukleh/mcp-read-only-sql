@@ -9,8 +9,9 @@ Every query passes three layers, in both implementations:
 None of them replaces a login that can only read. Review what it inherits, what `PUBLIC` may execute,
 and `SECURITY DEFINER` functions, because the check cannot look inside functions, views, casts or types.
 
-`tests/test_e2e_read_only.py` proves this against real databases, and
-`tests/test_security_readonly_integration.py` tests the second layer alone.
+`tests/test_e2e_read_only.py` tests all layers together against real databases.
+`tests/test_security_readonly_integration.py` tests the second layer alone, but only with a few kinds
+of statements, so it does not show that the database would refuse the others.
 
 ## PostgreSQL
 
@@ -31,7 +32,7 @@ The read-only mode, the timeout and `standard_conforming_strings` are set inside
 transaction. A connection pooler such as PgBouncer can hand each transaction to another server
 connection, so settings of the session would not be reliable.
 
-`client_encoding` and `standard_conforming_strings` are fixed so that the server splits strings the
+`client_encoding` and `standard_conforming_strings` are fixed so that PostgreSQL splits strings the
 way the check did.
 
 `psql` ignores its startup files here. Other libpq settings, such as environment variables and service

@@ -166,6 +166,7 @@ jobs:
       run: |
         uv build
 
+    # Update this when the commands or the result files change, and the README too.
     - name: Smoke test wheel
       run: |
         tmp_dir="$(mktemp -d)"

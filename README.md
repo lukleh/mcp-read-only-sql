@@ -76,7 +76,7 @@ the bundled drivers and needs no database client.
 | SSH tunnels with a password | `sshpass` |
 | DBeaver import with saved passwords | `openssl` |
 
-`psql` 16 and older read results through a cursor. That rules out parallel plans, and the server can
+`psql` 16 and older read results through a cursor. That rules out parallel plans, and PostgreSQL can
 keep working for up to one more `query_timeout` after the call has timed out.
 
 ## Results

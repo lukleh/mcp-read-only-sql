@@ -104,7 +104,8 @@ _TRANSACTION_PREFIX = re.compile(
 
 # Statement node classes that may appear anywhere in the tree (top level, CTE,
 # EXPLAIN body, sub-select). Everything else, including every DML/DDL/utility
-# statement pglast knows about, is refused by class.
+# statement pglast knows about, is refused by class. EXPLAIN ANALYZE runs the
+# statement it wraps, which is safe because that statement is checked too.
 _ALLOWED_STATEMENTS = (ast.SelectStmt, ast.ExplainStmt, ast.VariableShowStmt)
 
 # Non-volatile pg_catalog functions that still must not be reachable: they
