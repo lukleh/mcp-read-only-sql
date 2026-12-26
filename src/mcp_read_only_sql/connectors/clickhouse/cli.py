@@ -188,6 +188,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
                 # The client turns long dashes in its arguments into "--", which
                 # changes data and can start a comment the guard did not see. A
                 # file, readable only by this user, reaches the server unchanged.
+                # The client runs every statement in a file, so only the guard keeps it to one.
                 with tempfile.NamedTemporaryFile(
                     "w", encoding="utf-8", newline="", suffix=".sql"
                 ) as query_file:

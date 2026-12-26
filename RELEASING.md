@@ -13,7 +13,7 @@ workflow (trusted publisher), so there is no token to store.
    ./run_tests.sh  # needs Docker
    ```
 
-4. Commit on `main`, then tag and push. The workflow fails if the tag and `pyproject.toml` differ.
+4. Commit on `main`, then tag and push.
 
    ```bash
    git tag vX.Y.Z

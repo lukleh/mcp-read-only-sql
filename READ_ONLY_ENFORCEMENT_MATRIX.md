@@ -27,13 +27,12 @@ So the check parses the query with PostgreSQL's own grammar and accepts only `SE
 
 ### Why settings are sent with every query
 
-The read-only mode, the timeout and the string settings are set inside the query's own transaction. A
-connection pooler such as PgBouncer can hand each transaction to another server connection, so
-settings of the session would not be reliable.
+The read-only mode, the timeout and `standard_conforming_strings` are set inside the query's own
+transaction. A connection pooler such as PgBouncer can hand each transaction to another server
+connection, so settings of the session would not be reliable.
 
 `client_encoding` and `standard_conforming_strings` are fixed so that the server splits strings the
-way the check did. The CLI sends them in a separate command, because PostgreSQL parses a whole command
-string before it runs any of it.
+way the check did.
 
 `psql` ignores its startup files here. Other libpq settings, such as environment variables and service
 files, still supply connection defaults.
@@ -41,29 +40,23 @@ files, still supply connection defaults.
 ### Names that mean something else
 
 PostgreSQL finds unqualified names through `search_path`, so another user's `public.length(text)`
-could run in place of the built-in one. It also reads `alias.name` as the call `name(alias)` when there is no
-such column, and `name(value)` as a cast when a type has that name. The server therefore looks up the names
-in the same transaction, before the query runs.
+could run in place of the built-in one. It also reads `alias.name` as the call `name(alias)` when
+there is no such column, and `name(value)` as a cast when a type has that name. The server therefore
+looks up the names in the same transaction, before the query runs.
 
-This check is deliberately strict and sometimes refuses a harmless query. The error says which name is
-the problem and how to write it. To avoid most of these cases, give the login a `search_path` with
-only trusted schemas.
+This check is deliberately strict and sometimes refuses a harmless query. The error says which name
+is the problem and how to write it. It also assumes that nobody changes those definitions between
+the lookup and the query. To avoid most of these cases, give the login a `search_path` with only
+trusted schemas.
 
 PostgreSQL 13 and older also resolve names inside some built-in SQL functions this way, and the check
 does not cover that.
 
-### Limits
-
-- Queries with more than 10,000 operators and keywords are refused, because longer chains crash the
-  parser.
-- On databases that do not use UTF-8, quote names with non-ASCII letters and keep them within 63
-  bytes, counting 4 for each such letter. `MULE_INTERNAL` databases are not supported.
+`MULE_INTERNAL` databases are not supported, because PostgreSQL cannot convert that encoding to UTF-8.
 
 ## ClickHouse
 
-Every query is sent with `readonly=1`. A login whose profile locks `readonly` to 0 or 2 is refused;
-give it a profile with 1. If the profile locks `max_execution_time`, the server does not send its own
-timeout. A refused query is never repeated with weaker settings.
+Every query is sent with `readonly=1`, so the login's profile must allow that value.
 
 `readonly=1` does not stop everything either:
 
