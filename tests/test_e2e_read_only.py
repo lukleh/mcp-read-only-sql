@@ -774,6 +774,17 @@ async def test_an_oversized_query_does_not_stop_the_server(implementation, tmp_p
         assert await server.read("db", "SELECT 1 AS n") == "n\n1"
 
 
+async def test_a_comment_cannot_hide_a_failed_clickhouse_query(implementation, tmp_path):
+    backend = Backend("clickhouse", private=False)
+    failing = "SELECT throwIf(number = 90000) AS n FROM numbers(100000)"
+    async with running_server(tmp_path, connection(backend, implementation)) as server:
+        for hint in ("-- { serverError 395 }", "/* { error 395 } */"):
+            await server.refuse("db", f"{failing} {hint}")
+        # Comments that dbt and similar tools add keep working.
+        query = 'SELECT 1 AS n /* {"app": "dbt", "error": 1} */'
+        assert await server.read("db", query) == "n\n1"
+
+
 async def test_clickhouse_login_profiles(implementation, tmp_path):
     """Read-only logins work, and logins that cannot be made read-only do not."""
     backend = Backend("clickhouse", private=False)

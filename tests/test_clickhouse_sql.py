@@ -10,6 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_read_only_sql.connectors.clickhouse.cli import ClickHouseCLIConnector
 from mcp_read_only_sql.connectors.clickhouse.python import ClickHousePythonConnector
 from mcp_read_only_sql.connectors.clickhouse.sql import (
+    refuse_client_hints,
     sanitize_clickhouse_read_only_sql,
 )
 from mcp_read_only_sql.utils.sql_guard import ReadOnlyQueryError
@@ -565,9 +566,10 @@ def test_heredoc_after_a_number_is_refused():
     "SELECT * FROM clusterAllReplicas('c', (remote('h', 'd', 't')))",
     "SELECT * FROM cluster('c', merge('d', 't'), url('http://h/'))",
     "SELECT * FROM viewIfPermitted(SELECT 1 a ELSE url('http://h/', 'CSV'))",
+    "SELECT * FROM cluster('c', db.t, rand())",
 ])
 def test_table_function_older_servers_run_inside_another_is_refused(query):
-    with pytest.raises(ReadOnlyQueryError, match="viewIfPermitted, and cluster"):
+    with pytest.raises(ReadOnlyQueryError, match="viewIfPermitted, and any function call"):
         sanitize_clickhouse_read_only_sql(query)
 
 
@@ -609,3 +611,36 @@ def test_backslash_in_a_string_and_doubled_quote_in_a_name_are_allowed():
 ])
 def test_similar_reads_are_still_allowed(query):
     assert sanitize_clickhouse_read_only_sql(query) == query
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", [
+    "SELECT 1 -- { serverError 395 }",
+    "SELECT 1 -- note {serverError TIMEOUT_EXCEEDED}",
+    "SELECT /* x { error 395 } */ 1",
+    "SELECT 1 # { clientError 62 }",
+    "-- { echoOn }\nSELECT 1",
+    "SELECT 1 /* { echo } */",
+    "SELECT 1 -- { retry 3 until serverError 60 }",
+    "SELECT 1 /* a /* { serverError 1 } */ */",
+])
+async def test_client_test_hints_are_refused(query, clickhouse_config, monkeypatch):
+    connector = ClickHouseCLIConnector(clickhouse_config)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("rejected queries must not connect")
+
+    monkeypatch.setattr(connector, "_get_ssh_tunnel", unexpected)
+    with pytest.raises(ReadOnlyQueryError, match="test hints"):
+        await connector.execute_query(query)
+
+
+@pytest.mark.parametrize("query", [
+    'SELECT 1 /* {"app": "dbt", "node_id": "model.x"} */',
+    'SELECT 1 /* {"error": 1, "retry": 2} */',
+    "SELECT 1 -- error in the last run, see serverError",
+    "SELECT '-- { serverError 395 }', `{ echoOn }` FROM t",
+    "SELECT {error:UInt8} AS x",
+])
+def test_other_comments_and_text_are_not_hints(query):
+    refuse_client_hints(query)

@@ -135,6 +135,22 @@ async def test_live_result_over_the_limit_leaves_no_file(
 @pytest.mark.docker
 @pytest.mark.usefixtures("docker_check")
 @pytest.mark.anyio
+@pytest.mark.parametrize("implementation", ["python", "cli"])
+async def test_live_explain_ast_is_limited(implementation, tmp_path):
+    """The Python connector reads EXPLAIN AST in a way of its own."""
+    ensure_cli_available("clickhouse", implementation)
+    query = "EXPLAIN AST SELECT 1, 2, 3"
+    connector = build_connector("clickhouse", implementation, max_result_file_bytes=20)
+    with pytest.raises(ConnectorError, match="max_result_file_bytes"):
+        await connector.execute_query(query)
+    with pytest.raises(ToolError, match="max_result_file_bytes"):
+        await run_tool(connector, tmp_path, query)
+    assert result_files(tmp_path) == []
+
+
+@pytest.mark.docker
+@pytest.mark.usefixtures("docker_check")
+@pytest.mark.anyio
 async def test_live_psql_streams_instead_of_collecting_the_result():
     """The limit is hit by early rows although later rows would time out.
 

@@ -50,8 +50,11 @@ def _is_disputed_heredoc(query: str, start: int) -> bool:
     return end >= 0 and query.find(query[start:end + 1], end + 1) >= 0
 
 
-def _tokens(query: str) -> tuple[list[_Token], bool]:
-    """Tokenize ClickHouse quoting, heredocs, and nested/line comments."""
+def _tokens(query: str, comments: list[str] | None = None) -> tuple[list[_Token], bool]:
+    """Tokenize ClickHouse quoting, heredocs, and nested/line comments.
+
+    The text of each comment is added to ``comments`` when it is given.
+    """
     tokens = []
     parser_compatible = True
     i = 0
@@ -63,10 +66,14 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
             i += 1
         elif query.startswith(("--", "//", "#!", "# "), i):
             # A carriage return does not end a ClickHouse line comment.
+            start = i
             while i < len(query) and query[i] != "\n":
                 i += 1
+            if comments is not None:
+                comments.append(query[start:i])
         elif query.startswith("/*", i):
             depth = 1
+            start = i
             i += 2
             while i < len(query) and depth:
                 if query.startswith("/*", i):
@@ -79,6 +86,8 @@ def _tokens(query: str) -> tuple[list[_Token], bool]:
                     i += 1
             if depth:
                 raise ReadOnlyQueryError("Unterminated ClickHouse comment")
+            if comments is not None:
+                comments.append(query[start:i])
         elif ch in "xXbB" and query[i + 1:i + 2] == "'":
             # ClickHouse lexes adjacent hex/binary prefixes as string literals.
             # These forms allow digits only, without ordinary quote escapes.
@@ -203,9 +212,10 @@ def _refuse_unsafe_functions(tokens: list[_Token]) -> None:
         ):
             # Servers before 24.3 run url() and the like in there.
             raise ReadOnlyQueryError(
-                "ClickHouse viewIfPermitted, and cluster or clusterAllReplicas around "
-                "another table function, are not allowed because they can contact other "
-                "servers; inside cluster only merge, numbers and view are accepted"
+                "ClickHouse viewIfPermitted, and any function call inside the arguments of "
+                "cluster or clusterAllReplicas other than merge, numbers or view, are not "
+                "allowed because they can contact other servers; write names literally and "
+                "omit the sharding key"
             )
 
 
@@ -330,6 +340,33 @@ def _refuse_nested_commands(tokens: list[_Token]) -> None:
         if token.value == "SETTINGS" and _starts_settings_clause(tokens, i):
             raise ReadOnlyQueryError(
                 "ClickHouse SETTINGS clauses are not allowed; quote an identifier named SETTINGS"
+            )
+
+
+# clickhouse-client looks for these words in the first {...} of a comment. A
+# quoted JSON key such as {"error": 1} is not one of them.
+_CLIENT_HINT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:echo(?:On|Off)?|(?:retry|error|serverError|clientError)(?![\"'`]))"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def refuse_client_hints(query: str) -> None:
+    """Refuse the test hints clickhouse-client reads from comments.
+
+    ``-- { serverError 395 }`` makes the client hide that error, so a query that
+    failed halfway looks complete. ``-- { echoOn }`` adds the query to the result.
+    """
+    if "{" not in query:
+        return
+    comments: list[str] = []
+    _tokens(query, comments)
+    for comment in comments:
+        if _CLIENT_HINT.search(comment.partition("{")[2].partition("}")[0]):
+            raise ReadOnlyQueryError(
+                "Comments with clickhouse-client test hints, such as { serverError 395 } "
+                "or { echoOn }, are not allowed because they can hide a failed query; "
+                "remove the braces or the comment"
             )
 
 

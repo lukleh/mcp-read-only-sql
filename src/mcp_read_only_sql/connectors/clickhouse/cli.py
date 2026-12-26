@@ -13,7 +13,7 @@ from ...utils.sql_guard import ReadOnlyQueryError
 from ...utils.ssh_tunnel_cli import CLISSHTunnel
 from ..base_cli import BaseCLIConnector
 from .settings import PROBE_QUERY, decide_client_settings, refuses_sent_setting
-from .sql import sanitize_clickhouse_read_only_sql
+from .sql import refuse_client_hints, sanitize_clickhouse_read_only_sql
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,7 @@ class ClickHouseCLIConnector(BaseCLIConnector):
     ) -> str | None:
         """Run clickhouse-client and optionally stream output to a managed file."""
         sanitized_query = sanitize_clickhouse_read_only_sql(query)
+        refuse_client_hints(sanitized_query)
         selected_server = self._select_server(server)
 
         async with self._get_ssh_tunnel(server) as local_port:

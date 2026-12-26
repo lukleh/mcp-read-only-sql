@@ -38,14 +38,19 @@ and this project aims to follow [Semantic Versioning](https://semver.org/).
 
 - ClickHouse refuses `generateSerialID`, which advances a counter stored in
   Keeper, and `logTrace`, which writes to the server log. `readonly=1` allows
-  both.
+  both. A column or alias with one of these names, or named `hasColumnInTable`,
+  can no longer be queried, in any letter case.
 - ClickHouse refuses `DESCRIBE` of a table function. Servers before 26.3 ran
   `url()` or `remote()` there despite `readonly=1`, which could send query data to
   another server. Describe a table or a subquery instead.
 - ClickHouse refuses `hasColumnInTable`, which could send data to another server
   in the same way. Query `system.columns` instead. It also refuses
-  `viewIfPermitted`, and `cluster` or `clusterAllReplicas` around table functions
-  other than `merge`, `numbers` and `view`, which did so on servers before 24.3.
+  `viewIfPermitted`, and any function call inside the arguments of `cluster` or
+  `clusterAllReplicas` other than `merge`, `numbers` or `view`, because servers
+  before 24.3 ran `url()` there. This includes sharding keys such as `rand()` and
+  computed cluster names.
+- The ClickHouse CLI connector refuses comments with `clickhouse-client` test
+  hints. `-- { serverError 395 }` made a query that failed halfway look complete.
 - Long dashes could hide a second statement, `INTO OUTFILE` or a refused function
   from the checks of the ClickHouse CLI connector, because `clickhouse-client`
   turned them into comments afterwards. `INTO OUTFILE` could write local files.
