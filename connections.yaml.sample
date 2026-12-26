@@ -91,9 +91,9 @@
 # CLUSTER CONFIGURATIONS (Multiple Servers)
 # ============================================================================
 
-# PostgreSQL cluster (uses first server only - no load balancing)
+# PostgreSQL cluster (no load balancing or failover)
 - connection_name: postgres_cluster
-  description: PostgreSQL cluster - will connect to first available node
+  description: PostgreSQL cluster - uses the first server unless a query names another
   type: postgresql
   implementation: python
   servers:
@@ -103,11 +103,10 @@
   db: production  # For multiple databases, use allowed_databases + default_database
   username: app_reader
   password: change_me
-  # NOTE: Currently always uses first server - no load balancing implemented
 
-# ClickHouse cluster (uses first server only - no load balancing)
+# ClickHouse cluster (no load balancing or failover)
 - connection_name: clickhouse_cluster
-  description: ClickHouse cluster - will connect to first available node
+  description: ClickHouse cluster - uses the first server unless a query names another
   type: clickhouse
   implementation: python
   servers:
@@ -133,19 +132,19 @@
   password: change_me
   ssh_tunnel:
     host: bastion.example.com
-    port: 22  # Optional, defaults to 22
+    port: 22  # Optional; without it ssh uses the port from ~/.ssh/config, or 22
     user: tunnel_user
     private_key: ~/.ssh/id_rsa  # Path to private key
-    remote_host: 10.0.1.50  # Optional, defaults to localhost
-    remote_port: 5432  # Optional, defaults to server port
     # Host-key verification, as OpenSSH StrictHostKeyChecking:
     #   yes        (default) the bastion's key must already be in known_hosts:
     #              connected to it with ssh before, or ssh-keyscan its key and
     #              check the fingerprint against a trusted source before appending
-    #   accept-new trust on first use: records the bastion, refuses a changed key
+    #   accept-new trust on first use: records the bastion, refuses a changed key;
+    #              ignores the known_hosts files set in ~/.ssh/config, use known_hosts_file
     #   no         trusts every key and records nothing (previous behaviour)
     # host_key_checking: yes
     # known_hosts_file: ~/.ssh/known_hosts  # default; read with /etc/ssh/ssh_known_hosts, shared with ssh
+    # ssh_timeout: 30  # default, in seconds; leaves time to approve a hardware key
 
 # SSH tunnel with password authentication
 - connection_name: remote_clickhouse_ssh
@@ -274,8 +273,6 @@
     port: 2222  # Non-standard SSH port
     user: tunnel_user
     private_key: ~/.ssh/production_key
-    remote_host: primary.example.com
-    remote_port: 5432
 
 # ============================================================================
 # LOCAL DEVELOPMENT
@@ -305,11 +302,11 @@
 # NOTES
 # ============================================================================
 # 1. Default implementation is 'cli' if not specified
-# 2. Default ports: PostgreSQL=5432, ClickHouse=9000 (native protocol)
+# 2. Default ports: PostgreSQL=5432, ClickHouse=9000 with cli, 8123 with python
 # 3. Query and connection timeouts and the result size limit are configurable per connection
 # 4. Successful query results are written to ~/.local/state/lukleh/mcp-read-only-sql/results/
 # 5. Use 'db' for a single allowed database, or 'allowed_databases' + 'default_database' for multiple
-# 6. Multiple servers: Currently always uses first server (no load balancing/failover)
+# 6. Multiple servers: the first is used unless a query names another (no load balancing/failover)
 # 7. Passwords live directly in this YAML file
 # 8. All queries are forced to be read-only at multiple levels
 # 9. CLI implementations require the respective tools installed:
